@@ -66,7 +66,11 @@ const SAVE_DEBOUNCE_MS = 500;
  * ```
  */
 /** Maximum consecutive save failures before circuit breaker opens */
-const MAX_CONSECUTIVE_FAILURES = 3;
+export const MAX_CONSECUTIVE_FAILURES = 3;
+/** Cooldown before the first half-open retry after the breaker opens */
+export const CIRCUIT_BREAKER_BASE_COOLDOWN_MS = 30_000;
+/** Upper bound for the exponentially backed-off cooldown */
+export const CIRCUIT_BREAKER_MAX_COOLDOWN_MS = 300_000;
 
 export class StateStore {
   private state: AppState;
@@ -83,8 +87,15 @@ export class StateStore {
   private ralphStateDirty: boolean = false;
 
   // Circuit breaker for save failures (prevents hammering disk on persistent errors)
+  // Half-open: once the cooldown elapses the next save is attempted as a probe; a failed
+  // probe doubles the cooldown (capped), a successful one closes the breaker.
   private consecutiveSaveFailures: number = 0;
   private circuitBreakerOpen: boolean = false;
+  private breakerCooldownMs: number = CIRCUIT_BREAKER_BASE_COOLDOWN_MS;
+  private breakerNextRetryAt: number = 0;
+  private breakerSkipWarned: boolean = false;
+  private lastSaveError: string | null = null;
+  private breakerRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Guard against concurrent saveNowAsync() calls (debounce can race with in-flight write)
   private _saveInFlight: Promise<void> | null = null;
@@ -262,9 +273,8 @@ export class StateStore {
       return;
     }
 
-    // Circuit breaker: stop attempting writes after too many failures
-    if (this.circuitBreakerOpen) {
-      console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
+    // Circuit breaker: skip writes during the cooldown; after it, attempt a half-open probe
+    if (this.shouldSkipSave(false)) {
       return;
     }
 
@@ -285,12 +295,7 @@ export class StateStore {
       try {
         json = JSON.stringify(this.state);
       } catch (err) {
-        console.error('[StateStore] Failed to serialize state (circular reference or invalid data):', err);
-        this.consecutiveSaveFailures++;
-        if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          console.error('[StateStore] Circuit breaker OPEN - serialization failing repeatedly');
-          this.circuitBreakerOpen = true;
-        }
+        this.recordSaveFailure(err, 'serialize');
         return;
       }
     }
@@ -312,16 +317,10 @@ export class StateStore {
       await writeFile(tempPath, json, 'utf-8');
       await rename(tempPath, this.filePath);
 
-      this.consecutiveSaveFailures = 0;
-      if (this.circuitBreakerOpen) {
-        console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
-        this.circuitBreakerOpen = false;
-      }
+      this.recordSaveSuccess();
     } catch (err) {
-      console.error('[StateStore] Failed to write state file:', err);
       // Re-mark dirty so the data is retried on the next save cycle
       this.dirty = true;
-      this.consecutiveSaveFailures++;
 
       // Try to clean up temp file on error
       try {
@@ -330,11 +329,7 @@ export class StateStore {
         // Temp file may not exist
       }
 
-      // Check circuit breaker threshold
-      if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        console.error('[StateStore] Circuit breaker OPEN - writes failing repeatedly');
-        this.circuitBreakerOpen = true;
-      }
+      this.recordSaveFailure(err, 'write');
     }
   }
 
@@ -342,15 +337,17 @@ export class StateStore {
    * Synchronous immediate write to disk using atomic write pattern.
    * Used by flushAll() during shutdown when async is not appropriate.
    * Prefer saveNowAsync() for normal operation.
+   *
+   * @param opts.force - Attempt the write even while the circuit breaker is open and
+   *   cooling down (used by flush()/flushAll() so shutdown always tries to persist).
    */
-  saveNow(): void {
+  saveNow(opts: { force?: boolean } = {}): void {
     this.saveDeb.cancel();
     if (!this.dirty) {
       return;
     }
 
-    if (this.circuitBreakerOpen) {
-      console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
+    if (this.shouldSkipSave(opts.force === true)) {
       return;
     }
 
@@ -370,12 +367,7 @@ export class StateStore {
       try {
         json = JSON.stringify(this.state);
       } catch (err) {
-        console.error('[StateStore] Failed to serialize state (circular reference or invalid data):', err);
-        this.consecutiveSaveFailures++;
-        if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          console.error('[StateStore] Circuit breaker OPEN - serialization failing repeatedly');
-          this.circuitBreakerOpen = true;
-        }
+        this.recordSaveFailure(err, 'serialize');
         return;
       }
     }
@@ -394,24 +386,119 @@ export class StateStore {
       renameSync(tempPath, this.filePath);
       // Clear dirty flag only AFTER successful write
       this.dirty = false;
-      this.consecutiveSaveFailures = 0;
-      if (this.circuitBreakerOpen) {
-        console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
-        this.circuitBreakerOpen = false;
-      }
+      this.recordSaveSuccess();
     } catch (err) {
-      console.error('[StateStore] Failed to write state file:', err);
-      this.consecutiveSaveFailures++;
       try {
         if (existsSync(tempPath)) unlinkSync(tempPath);
       } catch {
         /* ignore */
       }
-      if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        console.error('[StateStore] Circuit breaker OPEN - writes failing repeatedly');
-        this.circuitBreakerOpen = true;
-      }
+      this.recordSaveFailure(err, 'write');
     }
+  }
+
+  /**
+   * Circuit breaker gate shared by both save paths. Returns true when the save must be
+   * skipped: the breaker is open and its cooldown has not elapsed (and the caller did not
+   * force the write). Once the cooldown elapses the save proceeds as a half-open probe.
+   * Skipped saves warn at most once per cooldown window and ensure a retry is scheduled.
+   */
+  private shouldSkipSave(force: boolean): boolean {
+    if (!this.circuitBreakerOpen || force) return false;
+    const remaining = this.breakerNextRetryAt - Date.now();
+    if (remaining <= 0) {
+      console.log('[StateStore] Circuit breaker HALF-OPEN - attempting save');
+      return false;
+    }
+    if (!this.breakerSkipWarned) {
+      this.breakerSkipWarned = true;
+      console.warn(
+        `[StateStore] Circuit breaker open - skipping saves for ${Math.ceil(remaining / 1000)}s ` +
+          `(${this.consecutiveSaveFailures} consecutive failures; last error: ${this.lastSaveError ?? 'unknown'})`
+      );
+    }
+    this.scheduleBreakerRetry();
+    return true;
+  }
+
+  /** Logs the real error and opens (or backs off) the circuit breaker as needed. */
+  private recordSaveFailure(err: unknown, kind: 'serialize' | 'write'): void {
+    console.error(
+      kind === 'serialize'
+        ? '[StateStore] Failed to serialize state (circular reference or invalid data):'
+        : '[StateStore] Failed to write state file:',
+      err
+    );
+    this.consecutiveSaveFailures++;
+    this.lastSaveError = err instanceof Error ? err.message : String(err);
+
+    if (this.circuitBreakerOpen) {
+      // Failed half-open probe (or forced flush): back off exponentially
+      this.breakerCooldownMs = Math.min(this.breakerCooldownMs * 2, CIRCUIT_BREAKER_MAX_COOLDOWN_MS);
+    } else if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
+      this.circuitBreakerOpen = true;
+      this.breakerCooldownMs = CIRCUIT_BREAKER_BASE_COOLDOWN_MS;
+    } else {
+      return;
+    }
+    this.breakerNextRetryAt = Date.now() + this.breakerCooldownMs;
+    this.breakerSkipWarned = false;
+    console.error(
+      `[StateStore] Circuit breaker OPEN - ${kind} failing repeatedly; retrying in ${this.breakerCooldownMs / 1000}s`
+    );
+    this.scheduleBreakerRetry();
+  }
+
+  /** Resets failure tracking after a successful write and closes the breaker. */
+  private recordSaveSuccess(): void {
+    this.consecutiveSaveFailures = 0;
+    this.lastSaveError = null;
+    this.breakerCooldownMs = CIRCUIT_BREAKER_BASE_COOLDOWN_MS;
+    this.breakerSkipWarned = false;
+    this.clearBreakerRetryTimer();
+    if (this.circuitBreakerOpen) {
+      console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
+      this.circuitBreakerOpen = false;
+    }
+  }
+
+  /**
+   * Ensures pending dirty state is retried once the cooldown elapses, even if no further
+   * save() calls arrive. The timer is unref'd so it never keeps the process alive.
+   */
+  private scheduleBreakerRetry(): void {
+    if (this.breakerRetryTimer) return;
+    const delay = Math.max(0, this.breakerNextRetryAt - Date.now());
+    this.breakerRetryTimer = setTimeout(() => {
+      this.breakerRetryTimer = null;
+      if (!this.dirty) return;
+      this.saveNowAsync().catch((err) => {
+        console.error('[StateStore] Circuit breaker retry save failed:', err);
+      });
+    }, delay);
+    this.breakerRetryTimer.unref?.();
+  }
+
+  private clearBreakerRetryTimer(): void {
+    if (this.breakerRetryTimer) {
+      clearTimeout(this.breakerRetryTimer);
+      this.breakerRetryTimer = null;
+    }
+  }
+
+  /** Circuit breaker status (for diagnostics / health endpoints). */
+  getSaveHealth(): {
+    circuitBreakerOpen: boolean;
+    consecutiveFailures: number;
+    lastError: string | null;
+    nextRetryAt: number | null;
+  } {
+    return {
+      circuitBreakerOpen: this.circuitBreakerOpen,
+      consecutiveFailures: this.consecutiveSaveFailures,
+      lastError: this.lastSaveError,
+      nextRetryAt: this.circuitBreakerOpen ? this.breakerNextRetryAt : null,
+    };
   }
 
   /**
@@ -435,8 +522,7 @@ export class StateStore {
         };
         console.log('[StateStore] Successfully recovered state from backup');
         // Reset circuit breaker after successful recovery
-        this.circuitBreakerOpen = false;
-        this.consecutiveSaveFailures = 0;
+        this.resetBreakerState();
         return true;
       }
     } catch (err) {
@@ -449,14 +535,26 @@ export class StateStore {
    * Reset the circuit breaker (for manual intervention).
    */
   resetCircuitBreaker(): void {
-    this.circuitBreakerOpen = false;
-    this.consecutiveSaveFailures = 0;
+    this.resetBreakerState();
     console.log('[StateStore] Circuit breaker manually reset');
   }
 
-  /** Flushes any pending main state save. Call before shutdown. */
+  private resetBreakerState(): void {
+    this.circuitBreakerOpen = false;
+    this.consecutiveSaveFailures = 0;
+    this.breakerCooldownMs = CIRCUIT_BREAKER_BASE_COOLDOWN_MS;
+    this.breakerNextRetryAt = 0;
+    this.breakerSkipWarned = false;
+    this.lastSaveError = null;
+    this.clearBreakerRetryTimer();
+  }
+
+  /**
+   * Flushes any pending main state save. Call before shutdown.
+   * Always attempts the write, even while the circuit breaker is open.
+   */
   flush(): void {
-    this.saveNow();
+    this.saveNow({ force: true });
   }
 
   /** Returns the full application state object. */
@@ -949,7 +1047,8 @@ export class StateStore {
     let ralphError: unknown = null;
 
     try {
-      this.saveNow();
+      // Shutdown must always attempt the write, even while the circuit breaker is open
+      this.saveNow({ force: true });
     } catch (err) {
       mainError = err;
       console.error('[StateStore] Error flushing main state:', err);
@@ -966,6 +1065,9 @@ export class StateStore {
     if (mainError || ralphError) {
       console.warn('[StateStore] flushAll completed with errors - some state may not be persisted');
     }
+
+    // Shutdown: don't leave a pending breaker retry behind
+    this.clearBreakerRetryTimer();
   }
 }
 
