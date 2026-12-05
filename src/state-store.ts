@@ -40,6 +40,7 @@ import {
   AgentProfile,
 } from './types.js';
 import { Debouncer, MAX_SESSION_TOKENS } from './utils/index.js';
+import { assertNotRealCodemanPath } from './utils/test-home-guard.js';
 
 /** Debounce delay for batching state writes (ms) */
 const SAVE_DEBOUNCE_MS = 500;
@@ -101,16 +102,21 @@ export class StateStore {
   private _saveInFlight: Promise<void> | null = null;
 
   constructor(filePath?: string) {
+    // Under vitest, refuse the REAL ~/.codeman before ANY fs access (incl. the legacy
+    // migration below, which renames directories in the home dir).
+    assertNotRealCodemanPath(filePath || join(homedir(), '.codeman', 'state.json'), 'StateStore');
     // Migrate legacy data directory (~/.claudeman → ~/.codeman)
     if (!filePath) {
       const legacyDir = join(homedir(), '.claudeman');
       const newDir = join(homedir(), '.codeman');
+      assertNotRealCodemanPath(newDir, 'StateStore legacy dir migration');
       if (existsSync(legacyDir) && !existsSync(newDir)) {
         console.log(`[state-store] Migrating data directory: ${legacyDir} → ${newDir}`);
         renameSync(legacyDir, newDir);
       }
       const legacyCasesDir = join(homedir(), 'claudeman-cases');
       const newCasesDir = join(homedir(), 'codeman-cases');
+      assertNotRealCodemanPath(newCasesDir, 'StateStore legacy cases migration');
       if (existsSync(legacyCasesDir) && !existsSync(newCasesDir)) {
         console.log(`[state-store] Migrating cases directory: ${legacyCasesDir} → ${newCasesDir}`);
         renameSync(legacyCasesDir, newCasesDir);

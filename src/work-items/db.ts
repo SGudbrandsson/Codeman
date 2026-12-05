@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
+import { assertNotRealCodemanPath } from '../utils/test-home-guard.js';
 
 let _db: Database.Database | null = null;
 let _dbPath: string | null = null;
@@ -70,6 +71,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_sent_at ON messages(sent_at DESC);
  */
 export function openDb(path?: string): Database.Database {
   const resolvedPath = path ?? join(homedir(), '.codeman', 'work-items.db');
+  assertNotRealCodemanPath(resolvedPath, 'work-items openDb');
 
   if (_db && _dbPath === resolvedPath) {
     return _db;
@@ -77,7 +79,9 @@ export function openDb(path?: string): Database.Database {
 
   // Ensure the directory exists (skip for :memory:)
   if (resolvedPath !== ':memory:') {
-    mkdirSync(join(homedir(), '.codeman'), { recursive: true });
+    const codemanDir = join(homedir(), '.codeman');
+    assertNotRealCodemanPath(codemanDir, 'work-items openDb (data dir)');
+    mkdirSync(codemanDir, { recursive: true });
   }
 
   const db = new Database(resolvedPath);
