@@ -909,3 +909,189 @@ describe('codex markdown file links open the file editor, never navigate', () =>
     }
   });
 });
+
+describe('pi thinking folds into tool groups', () => {
+  const T = '2026-01-01T00:00:00Z';
+  const think = (seq: number, text: string) => ({ type: 'thinking', text, timestamp: T, seq });
+  const use = (seq: number, id: string, name: string, input: Record<string, unknown> = { command: 'ls' }) => ({
+    type: 'tool_use',
+    id,
+    name,
+    input,
+    timestamp: T,
+    seq,
+  });
+  const result = (seq: number, toolUseId: string, content = 'ok') => ({
+    type: 'tool_result',
+    toolUseId,
+    content,
+    isError: false,
+    timestamp: T,
+    seq,
+  });
+
+  /**
+   * Top-level children of #transcriptView (skipping the live working bubble), each with its kind,
+   * and for groups the label, open state and body children in order.
+   */
+  const structure = () =>
+    page.evaluate(() => {
+      const TV = (window as W).TranscriptView;
+      const kids = Array.from(document.getElementById('transcriptView')!.children).filter(
+        (c) => c !== TV._thinkingBubbleEl
+      );
+      const kindOf = (el: Element): string => {
+        if (el.classList.contains('tv-tool-group')) return 'group';
+        if (el.classList.contains('tv-reasoning')) return 'thinking';
+        if (el.classList.contains('tv-skill-pill')) return 'pill';
+        if ((el as HTMLElement).dataset.toolId) return 'tool';
+        if (el.querySelector('.tv-assistant-dot')) return 'assistant';
+        return 'other';
+      };
+      return kids.map((el) => {
+        const kind = kindOf(el);
+        if (kind !== 'group') return { kind };
+        const header = el.querySelector('.tv-tool-group-header')!;
+        const body = el.querySelector('.tv-tool-group-body')!;
+        return {
+          kind,
+          label: el.querySelector('.tv-tool-group-label')!.textContent,
+          headerOpen: header.classList.contains('open'),
+          bodyOpen: body.classList.contains('open'),
+          body: Array.from(body.children).map(kindOf),
+          thinkingText: Array.from(body.querySelectorAll(':scope > .tv-reasoning .tv-reasoning-body')).map(
+            (b) => b.textContent
+          ),
+        };
+      });
+    });
+
+  async function loadPi(id: string, blocks: unknown[]): Promise<void> {
+    await addFakeSession(id, 'pi');
+    await mockTranscript(id, blocks);
+    await select(id);
+    await page.waitForFunction(() => (document.getElementById('transcriptView')?.children.length ?? 0) > 0, undefined, {
+      timeout: 5000,
+    });
+  }
+
+  it('leading thinking is absorbed into a new group and later thinking joins it; assistant text splits groups', async () => {
+    await loadPi('fake-pi-fold', [
+      tb(0, 'go'),
+      think(1000, 'first thought'),
+      use(1001, 'b1', 'bash'),
+      result(1002, 'b1'),
+      think(1003, 'second thought'),
+      use(1004, 'b2', 'bash'),
+      result(1005, 'b2'),
+      tb(1006, 'halfway there', 'assistant'),
+      think(1007, 'third thought'),
+      use(1008, 'r1', 'read', { path: 'a.txt' }),
+      result(1009, 'r1'),
+    ]);
+    const s = await structure();
+    expect(s.map((x) => x.kind)).toEqual(['other', 'group', 'assistant', 'group']);
+    expect(s.filter((x) => x.kind === 'thinking')).toHaveLength(0);
+    expect(s[1].body).toEqual(['thinking', 'tool', 'thinking', 'tool']);
+    expect(s[1].thinkingText).toEqual(['first thought', 'second thought']);
+    expect(s[3].body).toEqual(['thinking', 'tool']);
+    expect(s[3].thinkingText).toEqual(['third thought']);
+  });
+
+  it('group labels count tool calls only, not folded thinking rows', async () => {
+    const s = await structure();
+    const groups = s.filter((x) => x.kind === 'group');
+    expect(groups.map((g) => g.label)).toEqual(['bash · 1 more', 'read']);
+  });
+
+  it('history-loaded groups with folded thinking stay collapsed', async () => {
+    const s = await structure();
+    for (const g of s.filter((x) => x.kind === 'group')) {
+      expect(g.headerOpen).toBe(false);
+      expect(g.bodyOpen).toBe(false);
+    }
+  });
+
+  it('thinking followed by assistant text stays standalone and creates no group', async () => {
+    await loadPi('fake-pi-think-text', [tb(0, 'q'), think(1000, 'pondering'), tb(1001, 'the answer', 'assistant')]);
+    const s = await structure();
+    expect(s.map((x) => x.kind)).toEqual(['other', 'thinking', 'assistant']);
+    expect(await page.locator('#transcriptView .tv-tool-group').count()).toBe(0);
+  });
+
+  it('several consecutive leading thinking rows are all absorbed, in order, before the tool', async () => {
+    await loadPi('fake-pi-multi-think', [
+      tb(0, 'q'),
+      think(1000, 'thought A'),
+      think(1001, 'thought B'),
+      use(1002, 'b1', 'bash'),
+      result(1003, 'b1'),
+    ]);
+    const s = await structure();
+    expect(s.map((x) => x.kind)).toEqual(['other', 'group']);
+    expect(s[1].body).toEqual(['thinking', 'thinking', 'tool']);
+    expect(s[1].thinkingText).toEqual(['thought A', 'thought B']);
+    expect(s[1].label).toBe('bash');
+  });
+
+  it('live thinking and tool blocks join the trailing group and auto-open it', async () => {
+    const id = 'fake-pi-live-fold';
+    await loadPi(id, [tb(0, 'q'), think(1000, 'history thought'), use(1001, 'b1', 'bash'), result(1002, 'b1')]);
+    const before = await structure();
+    expect(before[1].kind).toBe('group');
+    expect(before[1].headerOpen).toBe(false);
+
+    await page.evaluate((sid) => {
+      const app = (window as W).app;
+      const T0 = '2026-01-01T00:00:10Z';
+      app._onTranscriptBlock({
+        sessionId: sid,
+        block: { type: 'thinking', text: 'live thought', timestamp: T0, seq: 2000 },
+      });
+      app._onTranscriptBlock({
+        sessionId: sid,
+        block: { type: 'tool_use', id: 'b2', name: 'bash', input: { command: 'pwd' }, timestamp: T0, seq: 2001 },
+      });
+    }, id);
+    await page.waitForTimeout(200);
+
+    const s = await structure();
+    expect(s.map((x) => x.kind)).toEqual(['other', 'group']);
+    expect(s[1].body).toEqual(['thinking', 'tool', 'thinking', 'tool']);
+    expect(s[1].thinkingText).toEqual(['history thought', 'live thought']);
+    expect(s[1].label).toBe('bash · 1 more');
+    expect(s[1].headerOpen).toBe(true);
+    expect(s[1].bodyOpen).toBe(true);
+  });
+
+  it('a skill launch removes only its tool: the group keeps the other tool and the thinking rows', async () => {
+    await loadPi('fake-pi-skill-keep', [
+      tb(0, 'q'),
+      think(1000, 'before bash'),
+      use(1001, 'b1', 'bash'),
+      result(1002, 'b1'),
+      think(1003, 'before skill'),
+      use(1004, 's1', 'Skill', { skill: 'demo' }),
+      result(1005, 's1', 'Launching skill: demo'),
+    ]);
+    const s = await structure();
+    expect(s.map((x) => x.kind)).toEqual(['other', 'group', 'pill']);
+    expect(s[1].label).toBe('bash');
+    expect(s[1].body).toEqual(['thinking', 'tool', 'thinking']);
+    expect(s[1].thinkingText).toEqual(['before bash', 'before skill']);
+    expect(await page.locator('#transcriptView [data-tool-id="s1"]').count()).toBe(0);
+  });
+
+  it('a skill launch that empties the group unwraps the thinking row to top level before the pill', async () => {
+    await loadPi('fake-pi-skill-unwrap', [
+      tb(0, 'q'),
+      think(1000, 'about to launch'),
+      use(1001, 's1', 'Skill', { skill: 'demo' }),
+      result(1002, 's1', 'Launching skill: demo'),
+    ]);
+    const s = await structure();
+    expect(s.map((x) => x.kind)).toEqual(['other', 'thinking', 'pill']);
+    expect(await page.locator('#transcriptView .tv-tool-group').count()).toBe(0);
+    expect(await page.textContent('#transcriptView > .tv-reasoning .tv-reasoning-body')).toBe('about to launch');
+  });
+});
