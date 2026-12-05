@@ -364,6 +364,32 @@ describe('archive-time transcriptPath fallback', () => {
   }
 });
 
+describe('clearSession always kills the mux session', () => {
+  // Regression: clearSession passed `force` positionally as Session.stop()'s `killMux`, so a
+  // normal Clear (force=false) only detached and leaked the codeman-<id> tmux session + harness.
+  for (const force of [false, true]) {
+    it(`calls stop(killMux=true) with immediate=${force} for force=${force}`, async () => {
+      const id = `sess-clear-kills-mux-${force}`;
+      const s = await addSession(id, 'pi');
+      srv.store.setSession(id, s.toState());
+      const stop = vi.spyOn(s, 'stop').mockResolvedValue(undefined);
+
+      srv.getModelConfig = async () => {
+        throw new Error('stop-before-child-spawn');
+      };
+      try {
+        await expect(srv.clearSession(id, force)).rejects.toThrow('stop-before-child-spawn');
+      } finally {
+        delete (srv as unknown as Record<string, unknown>).getModelConfig;
+      }
+
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledWith(true, { immediate: force });
+      expect(srv.store.getSession(id)?.status).toBe('archived');
+    });
+  }
+});
+
 describe('pi authoritative transcript path (acceptHarnessTranscriptPath)', () => {
   const waitFor = async (cond: () => boolean, ms = 5000) => {
     for (let t = 0; t < ms && !cond(); t += 25) await new Promise((r) => setTimeout(r, 25));

@@ -625,6 +625,61 @@ describe('killAttachClientForShutdown()', () => {
   });
 });
 
+describe("stop()'s immediate option (forced Clear)", () => {
+  // GRACEFUL_SHUTDOWN_DELAY_MS in src/session.ts: the SIGTERM grace wait before SIGKILL.
+  const GRACE_MS = 100;
+
+  // Runs stop() with process.kill stubbed (no real signals) and setTimeout spied (still real),
+  // returning how many grace-period timers stop() scheduled.
+  async function stopCountingGraceTimers(session: Session, killMux: boolean, options?: { immediate?: boolean }) {
+    const processKill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      await session.stop(killMux, options);
+      return timeoutSpy.mock.calls.filter(([, delay]) => delay === GRACE_MS).length;
+    } finally {
+      timeoutSpy.mockRestore();
+      processKill.mockRestore();
+    }
+  }
+
+  it('stop(true, { immediate: true }) kills the mux session once and skips the SIGTERM grace wait', async () => {
+    installFake('claudeTranscript', 'idle');
+    const { session, mux } = makeSession('claude');
+    await session.startInteractive();
+    const id = session.id;
+
+    const graceTimers = await stopCountingGraceTimers(session, true, { immediate: true });
+
+    expect(mux.killSession).toHaveBeenCalledTimes(1);
+    expect(mux.killSession).toHaveBeenCalledWith(id);
+    expect(graceTimers).toBe(0);
+    expect(session.status).toBe('stopped');
+  });
+
+  it('stop(true) without immediate still waits the SIGTERM grace period', async () => {
+    installFake('claudeTranscript', 'idle');
+    const { session, mux } = makeSession('claude');
+    await session.startInteractive();
+
+    const graceTimers = await stopCountingGraceTimers(session, true);
+
+    expect(mux.killSession).toHaveBeenCalledTimes(1);
+    expect(graceTimers).toBe(1);
+  });
+
+  it('stop(false, { immediate: true }) only detaches and never kills the mux session', async () => {
+    installFake('claudeTranscript', 'idle');
+    const { session, mux } = makeSession('claude');
+    await session.startInteractive();
+
+    await stopCountingGraceTimers(session, false, { immediate: true });
+
+    expect(mux.killSession).not.toHaveBeenCalled();
+    expect(session.status).toBe('idle');
+  });
+});
+
 describe('dead state preservation and clearing', () => {
   it("the interactive attach client's exit keeps a dead pane 'stopped' (not idle)", async () => {
     installFake('claudeTranscript', 'idle');

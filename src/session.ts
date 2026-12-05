@@ -3262,6 +3262,8 @@ export class Session extends EventEmitter {
    *   intends to reuse this same Session object on resume: `destroy()` disposes the
    *   trackers' cleanup managers, severs their *internal* sub-component wiring and latches
    *   `BashToolParser._destroyed`, none of which re-registering listeners can undo.
+   * @param options.immediate - With killMux, skip the SIGTERM grace period and SIGKILL the
+   *   PTY right away (used by a forced Clear). No effect when only detaching.
    *
    * @example
    * ```typescript
@@ -3272,7 +3274,10 @@ export class Session extends EventEmitter {
    * await session.stop(false);
    * ```
    */
-  async stop(killMux: boolean = true, options: { preserveTrackers?: boolean } = {}): Promise<void> {
+  async stop(
+    killMux: boolean = true,
+    options: { preserveTrackers?: boolean; immediate?: boolean } = {}
+  ): Promise<void> {
     // Set stopped flag first to prevent new timers from being created
     this._isStopped = true;
 
@@ -3376,8 +3381,10 @@ export class Session extends EventEmitter {
           console.warn('[Session] Failed to send SIGTERM to PTY process (may already be dead):', err);
         }
 
-        // Give it a moment to terminate gracefully
-        await new Promise((resolve) => setTimeout(resolve, GRACEFUL_SHUTDOWN_DELAY_MS));
+        // Give it a moment to terminate gracefully (skipped when the caller wants an immediate kill)
+        if (!options.immediate) {
+          await new Promise((resolve) => setTimeout(resolve, GRACEFUL_SHUTDOWN_DELAY_MS));
+        }
 
         // Force kill with SIGKILL if still alive
         try {

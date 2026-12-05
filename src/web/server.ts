@@ -1647,9 +1647,10 @@ export class WebServer extends EventEmitter {
       this.lastTerminalEventTime.delete(sessionId);
 
       // 7. Kill Claude process + tmux pane.
-      // force=true: immediate SIGKILL; force=false: graceful stop
-      // In both cases we kill the mux pane (killMux=true) but the process signal differs
-      await session.stop(force);
+      // Always killMux=true: a Clear must tear down the codeman-<id> tmux session and the
+      // harness inside it (stop(false) only detaches, which leaked tmux sessions).
+      // force=true skips the SIGTERM grace period and SIGKILLs immediately.
+      await session.stop(true, { immediate: force });
 
       // 8. Remove from live session map (stays in state.json as archived)
       this.sessions.delete(sessionId);
