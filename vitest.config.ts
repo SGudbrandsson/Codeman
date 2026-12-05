@@ -6,6 +6,10 @@ export default defineConfig({
     environment: 'node',
     include: ['test/**/*.test.ts'],
     setupFiles: ['./test/setup.ts'],
+    // Must stay 'forks': test/setup.ts moves $HOME to a temp dir, and os.homedir() only
+    // follows $HOME on a process main thread. Under 'threads' it would keep returning the
+    // REAL home and tests would read/overwrite the user's real ~/.codeman (setup throws).
+    pool: 'forks',
     // Run test files sequentially to respect mux session limits
     // Individual tests within files still run in parallel where safe
     fileParallelism: false,
