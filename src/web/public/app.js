@@ -5221,13 +5221,21 @@ const TranscriptView = {
         if (block.toolUseId) delete this._pendingToolUses[block.toolUseId];
         const pill = this._renderSkillPill(skillName);
         if (pendingEl) {
-          // pendingEl may be inside a .tv-tool-group body. Remove the whole group
-          // from this._container, then append the pill directly to the container.
+          // pendingEl may be inside a .tv-tool-group body. Remove only the tool
+          // element: the group may also hold other tools or folded pi reasoning
+          // rows, which must survive. If no tools remain, unwrap any reasoning rows
+          // back to top level and drop the group; otherwise refresh its label.
           const group = pendingEl.closest('.tv-tool-group');
+          pendingEl.remove();
           if (group && group.parentElement === this._container) {
-            group.remove();
-          } else {
-            pendingEl.remove();
+            const body = group.querySelector('.tv-tool-group-body');
+            const hasTools = !!body && !!body.querySelector(':scope > [data-tool-id], :scope > .tv-block:not(.tv-reasoning)');
+            if (hasTools) {
+              this._updateToolGroupLabel(group);
+            } else {
+              if (body) while (body.firstElementChild) this._container.insertBefore(body.firstElementChild, group);
+              group.remove();
+            }
           }
         }
         this._container.appendChild(pill);
@@ -5257,6 +5265,17 @@ const TranscriptView = {
       if (block.type === 'tool_use' || block.type === 'tool_result') {
         this._appendToToolGroup(el, scroll);
         this._ensureThinkingBubbleLast();
+      } else if (block.type === 'thinking') {
+        // Pi emits a thinking block before nearly every tool call. Fold it into the
+        // trailing tool group when there is one; otherwise leave it standalone (a
+        // following tool call absorbs it into a new group in _appendToToolGroup).
+        const last = this._lastMeaningfulChild();
+        if (last?.classList.contains('tv-tool-group')) {
+          this._appendToToolGroup(el, scroll);
+        } else {
+          this._container.appendChild(el);
+        }
+        this._ensureThinkingBubbleLast();
       } else {
         this._container.appendChild(el);
         this._ensureThinkingBubbleLast();
@@ -5269,6 +5288,12 @@ const TranscriptView = {
     }
   },
 
+  /** Last top-level transcript element, skipping the live "working" thinking bubble. */
+  _lastMeaningfulChild() {
+    const lastChild = this._container.lastElementChild;
+    return (lastChild && lastChild === this._thinkingBubbleEl) ? lastChild.previousElementSibling : lastChild;
+  },
+
   /** Add a tool wrapper element to the current tool group, creating one if needed.
    * @param {HTMLElement} toolEl - The tool wrapper element to add.
    * @param {boolean} [isLive=false] - True when appending during a live session (scroll=true).
@@ -5276,10 +5301,9 @@ const TranscriptView = {
    *   History renders (isLive=false) always start collapsed for a clean view.
    */
   _appendToToolGroup(toolEl, isLive) {
-    const lastChild = this._container.lastElementChild;
     // Skip the thinking bubble so consecutive tool calls from different tools
     // still land in the same group during live streaming.
-    const lastMeaningful = (lastChild && lastChild === this._thinkingBubbleEl) ? lastChild.previousElementSibling : lastChild;
+    const lastMeaningful = this._lastMeaningfulChild();
     let group;
     if (lastMeaningful?.classList.contains('tv-tool-group')) {
       group = lastMeaningful;
@@ -5310,6 +5334,15 @@ const TranscriptView = {
 
       group.appendChild(header);
       group.appendChild(body);
+      // Absorb standalone pi reasoning rows that directly lead this tool call so
+      // thinking + tool activity fold into one group.
+      const leading = [];
+      let prev = lastMeaningful;
+      while (prev && prev.classList.contains('tv-reasoning')) {
+        leading.unshift(prev);
+        prev = prev.previousElementSibling;
+      }
+      for (const r of leading) body.appendChild(r);
       this._container.appendChild(group);
     }
     group.querySelector('.tv-tool-group-body').appendChild(toolEl);
@@ -5329,7 +5362,8 @@ const TranscriptView = {
   /** Recount tool wrappers in a group and update the header label. */
   _updateToolGroupLabel(group) {
     if (!group) return;
-    const n = group.querySelectorAll('.tv-tool-group-body > [data-tool-id], .tv-tool-group-body > .tv-block').length;
+    // Count tools only — folded pi reasoning rows (.tv-reasoning) are not tool calls.
+    const n = group.querySelectorAll('.tv-tool-group-body > [data-tool-id], .tv-tool-group-body > .tv-block:not(.tv-reasoning)').length;
     const label = group.querySelector('.tv-tool-group-label');
     if (!label) return;
     // Read tool name from the text node only (last child), not textContent which includes icon glyph

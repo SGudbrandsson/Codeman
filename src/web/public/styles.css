@@ -10233,6 +10233,8 @@ kbd {
   color: #94a3b8; font-size: 0.8rem; white-space: pre-wrap; word-break: break-word;
 }
 .tv-reasoning-body.open { display: block; }
+/* Folded into a tool group: line up with the .tv-tool-row entries around it. */
+.tv-tool-group-body .tv-reasoning { margin: 4px 0; padding: 0 9px; }
 
 /* In-flow thinking indicator bubble */
 .tv-thinking-bubble {
