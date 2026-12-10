@@ -10,7 +10,7 @@
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { getStore } from '../src/state-store.js';
 import { Session } from '../src/session.js';
@@ -42,6 +42,9 @@ beforeAll(() => {
   // so this test never touches the user's real ~/.codeman/state.json.
   store = getStore(statePath);
   expect(store.getState().config.stateFilePath).toBe(statePath);
+  // The lifecycle log / push store / settings still resolve via homedir(); test/setup.ts
+  // points HOME at a temp dir, so make sure that isolation is in effect.
+  expect(homedir()).not.toBe(userInfo().homedir);
   server = new WebServer(0, false, true);
 });
 

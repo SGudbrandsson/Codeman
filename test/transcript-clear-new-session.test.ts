@@ -18,6 +18,8 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
+import { homedir, userInfo } from 'node:os';
+import { join, sep } from 'node:path';
 import { WebServer } from '../src/web/server.js';
 
 const PORT = 3213;
@@ -165,6 +167,15 @@ let browser: Browser;
 
 beforeAll(async () => {
   server = new WebServer(PORT, false, true);
+  // This file once overwrote the user's REAL ~/.codeman/state.json (start() runs
+  // cleanupStaleSessions(), and each test POSTs a session). test/setup.ts moves HOME to a
+  // temp dir; refuse to start() unless the state store really landed there.
+  const storePath = (server as unknown as { store: { filePath: string } }).store.filePath;
+  const realHome = userInfo().homedir;
+  if (!storePath.startsWith(homedir() + sep) || storePath.startsWith(join(realHome, '.codeman'))) {
+    throw new Error(`state store not isolated from the real home: ${storePath}`);
+  }
+  expect(homedir()).not.toBe(realHome);
   await server.start();
   browser = await chromium.launch({ headless: true });
 }, 30_000);

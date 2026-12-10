@@ -12,6 +12,7 @@ import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { assertNotRealCodemanPath } from './utils/test-home-guard.js';
 import type { LifecycleEventType, LifecycleEntry } from './types.js';
 
 const MAX_LINES = 10_000;
@@ -23,6 +24,7 @@ export class SessionLifecycleLog {
 
   constructor(filePath?: string) {
     this.filePath = filePath || join(homedir(), '.codeman', 'session-lifecycle.jsonl');
+    assertNotRealCodemanPath(this.filePath, 'SessionLifecycleLog');
     const dir = dirname(this.filePath);
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });

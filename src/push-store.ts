@@ -12,6 +12,7 @@ import { homedir } from 'node:os';
 import webpush from 'web-push';
 import type { VapidKeys, PushSubscriptionRecord } from './types.js';
 import { Debouncer } from './utils/index.js';
+import { assertNotRealCodemanPath } from './utils/test-home-guard.js';
 
 const DATA_DIR = join(homedir(), '.codeman');
 const KEYS_FILE = join(DATA_DIR, 'push-keys.json');
@@ -25,6 +26,7 @@ export class PushSubscriptionStore {
   private _disposed = false;
 
   constructor() {
+    assertNotRealCodemanPath(DATA_DIR, 'PushSubscriptionStore');
     this.loadSubscriptions();
   }
 

@@ -8,6 +8,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { assertNotRealCodemanPath } from './utils/test-home-guard.js';
 
 export interface DormantWorktree {
   id: string;
@@ -24,6 +25,7 @@ export class WorktreeStore {
 
   constructor(filePath?: string) {
     this.filePath = filePath ?? join(homedir(), '.codeman', 'worktrees.json');
+    assertNotRealCodemanPath(this.filePath, 'WorktreeStore');
     this._load();
   }
 
