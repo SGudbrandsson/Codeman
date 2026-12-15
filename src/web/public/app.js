@@ -2410,6 +2410,237 @@ const TerminalSearch = {
   },
 };
 
+// ═══════════════════════════════════════════════════════════════
+// Project (case) list helpers + folder browser
+// ═══════════════════════════════════════════════════════════════
+
+/** Return a new array of cases sorted by name (case-insensitive, numeric-aware). */
+function sortCasesByName(cases) {
+  return [...(cases || [])].sort((a, b) =>
+    String(a?.name || '').localeCompare(String(b?.name || ''), undefined, { sensitivity: 'base', numeric: true }));
+}
+
+/**
+ * Case-insensitive project filter. Plain text = substring match; a query with
+ * `*` / `?` is a glob (unanchored, i.e. contains-semantics). Empty query matches all.
+ */
+function projectFilterMatches(query, ...fields) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return true;
+  let test;
+  if (/[*?]/.test(q)) {
+    const pattern = q.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    let re;
+    try { re = new RegExp(pattern); } catch { re = null; }
+    test = re ? (f) => re.test(f) : (f) => f.includes(q);
+  } else {
+    test = (f) => f.includes(q);
+  }
+  return fields.some(f => f != null && f !== '' && test(String(f).toLowerCase()));
+}
+
+/** Abbreviate the user's home directory in a path as `~`. */
+function abbreviateHomePath(p) {
+  if (!p) return '';
+  const home = (window.app && app._homeDir) || null;
+  if (home) {
+    if (p === home) return '~';
+    if (p.startsWith(home + '/')) return '~' + p.slice(home.length);
+    return p;
+  }
+  const m = p.match(/^(\/home\/[^/]+|\/Users\/[^/]+|\/root)(\/.*)?$/);
+  return m ? '~' + (m[2] || '') : p;
+}
+
+/** Expand a leading `~` using the known home dir (server also expands it). */
+function expandHomePath(p) {
+  const home = window.app && app._homeDir;
+  if (!p || !home) return p;
+  if (p === '~') return home;
+  if (p.startsWith('~/')) return home + p.slice(1);
+  return p;
+}
+
+/**
+ * Modal directory browser backed by GET /api/fs/dirs.
+ * FolderBrowser.open({ startPath, title, onPick(path, { asProject }) })
+ */
+const FolderBrowser = {
+  _opts: null,
+  _path: null,
+  _parent: null,
+  _home: null,
+  _failedPath: null, // path of the last failed listing (retried by "Show hidden")
+  _showHidden: false,
+  _seq: 0,
+  _bound: false,
+
+  _el(id) { return document.getElementById(id); },
+
+  _bind() {
+    if (this._bound) return;
+    const pathInput = this._el('folderBrowserPath');
+    if (!pathInput) return;
+    this._bound = true;
+    pathInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = pathInput.value.trim();
+        if (v) this._navigate(v);
+      }
+    });
+    this._el('folderBrowserUp')?.addEventListener('click', () => { if (this._parent) this._navigate(this._parent); });
+    this._el('folderBrowserHome')?.addEventListener('click', () => this._navigate(this._home || '~'));
+    this._el('folderBrowserShowHidden')?.addEventListener('change', (e) => {
+      this._showHidden = !!e.target.checked;
+      // In an error state, retry the failed path rather than jumping to the default
+      this._navigate(this._path || this._failedPath || '');
+    });
+    this._el('folderBrowserUseParent')?.addEventListener('click', () => this._pick(false));
+    this._el('folderBrowserOpenExisting')?.addEventListener('click', () => this._pick(true));
+    this._el('folderBrowserList')?.addEventListener('click', (e) => {
+      const row = e.target.closest('.folder-browser-entry[data-path]');
+      if (row) this._navigate(row.dataset.path);
+    });
+    this._el('folderBrowserCrumbs')?.addEventListener('click', (e) => {
+      const seg = e.target.closest('.folder-browser-crumb[data-path]');
+      if (seg) this._navigate(seg.dataset.path);
+    });
+  },
+
+  open(opts = {}) {
+    const modal = this._el('folderBrowserModal');
+    if (!modal) return;
+    this._bind();
+    this._opts = opts;
+    const title = this._el('folderBrowserTitle');
+    if (title) title.textContent = opts.title || 'Choose folder';
+    const hidden = this._el('folderBrowserShowHidden');
+    if (hidden) hidden.checked = this._showHidden;
+    modal.classList.add('active');
+    this._path = null;
+    this._parent = null;
+    this._failedPath = null;
+    // A typed parent may not exist yet — fall back to the server default.
+    this._navigate(opts.startPath || '', { fallbackToDefault: !!opts.startPath });
+  },
+
+  close() {
+    this._el('folderBrowserModal')?.classList.remove('active');
+    this._opts = null;
+  },
+
+  isOpen() { return !!this._el('folderBrowserModal')?.classList.contains('active'); },
+
+  _pick(asProject) {
+    if (!this._path || !this._opts) return;
+    const cb = this._opts.onPick;
+    const path = this._path;
+    this.close();
+    if (typeof cb === 'function') cb(path, { asProject });
+  },
+
+  async _navigate(path, { fallbackToDefault = false } = {}) {
+    const seq = ++this._seq;
+    const list = this._el('folderBrowserList');
+    if (list) list.innerHTML = '<div class="folder-browser-state">Loading…</div>';
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    if (this._showHidden) params.set('showHidden', 'true');
+    let data;
+    try {
+      const res = await fetch('/api/fs/dirs?' + params.toString());
+      data = await res.json();
+    } catch (err) {
+      data = { success: false, error: err.message || 'Request failed' };
+    }
+    if (seq !== this._seq || !this.isOpen()) return; // superseded / closed
+    if (!data || !data.success) {
+      if (fallbackToDefault) { this._navigate(''); return; }
+      this._renderError(path, (data && data.error) || 'Could not open folder');
+      return;
+    }
+    const d = data.data;
+    this._failedPath = null;
+    this._path = d.path;
+    this._parent = d.parent;
+    this._home = d.home || this._home;
+    if (d.home && window.app) app._homeDir = d.home;
+    this._render(d);
+  },
+
+  _setNav() {
+    const up = this._el('folderBrowserUp');
+    if (up) up.disabled = !this._parent;
+    const usable = !!this._path;
+    const useBtn = this._el('folderBrowserUseParent');
+    const openBtn = this._el('folderBrowserOpenExisting');
+    if (useBtn) useBtn.disabled = !usable;
+    if (openBtn) openBtn.disabled = !usable;
+  },
+
+  _renderCrumbs(path) {
+    const crumbs = this._el('folderBrowserCrumbs');
+    if (!crumbs) return;
+    if (!path) { crumbs.innerHTML = ''; return; }
+    const parts = path.split('/').filter(Boolean);
+    let html = '<button type="button" class="folder-browser-crumb" data-path="/">/</button>';
+    let acc = '';
+    parts.forEach((part, i) => {
+      acc += '/' + part;
+      const isLast = i === parts.length - 1;
+      html += (i > 0 ? '<span class="folder-browser-crumb-sep">/</span>' : '') +
+        `<button type="button" class="folder-browser-crumb${isLast ? ' current' : ''}" data-path="${escapeHtml(acc)}">${escapeHtml(part)}</button>`;
+    });
+    crumbs.innerHTML = html;
+    crumbs.scrollLeft = crumbs.scrollWidth;
+  },
+
+  _render(d) {
+    const pathInput = this._el('folderBrowserPath');
+    if (pathInput) pathInput.value = abbreviateHomePath(d.path);
+    this._renderCrumbs(d.path);
+    this._setNav();
+    const list = this._el('folderBrowserList');
+    if (!list) return;
+    if (!d.entries || d.entries.length === 0) {
+      list.innerHTML = '<div class="folder-browser-state">No subfolders</div>';
+      return;
+    }
+    const folderSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+    const gitSvg = '<svg class="folder-browser-git" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-label="git repository"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
+    let html = '';
+    for (const e of d.entries) {
+      html += `<button type="button" class="folder-browser-entry" data-path="${escapeHtml(e.path)}">` +
+        `<span class="folder-browser-entry-icon">${folderSvg}</span>` +
+        `<span class="folder-browser-entry-name">${escapeHtml(e.name)}</span>` +
+        (e.isGitRepo ? gitSvg : '') +
+        '<span class="folder-browser-entry-chevron" aria-hidden="true">›</span>' +
+        '</button>';
+    }
+    if (d.truncated) html += '<div class="folder-browser-state">Showing the first 1000 folders</div>';
+    list.innerHTML = html;
+    list.scrollTop = 0;
+  },
+
+  _renderError(path, message) {
+    // Up returns to the last folder that listed fine; Home always works. The
+    // failed location can't be picked.
+    const pathInput = this._el('folderBrowserPath');
+    if (pathInput && path) pathInput.value = path;
+    this._failedPath = path || null;
+    // Keep the last good folder as Up target across consecutive errors
+    this._parent = this._path || this._parent || null;
+    this._path = null;
+    this._renderCrumbs('');
+    this._setNav();
+    const list = this._el('folderBrowserList');
+    if (list) {
+      list.innerHTML = `<div class="folder-browser-state folder-browser-error">${escapeHtml(message)}</div>`;
+    }
+  },
+};
+
 /** Cross-session fuzzy switcher. Ctrl+Shift+F to open. */
 const SessionSwitcher = {
   _modal: null,
@@ -2461,12 +2692,21 @@ const SessionSwitcher = {
     if (this._modal.classList.contains('open')) { this.close(); } else { this.open(); }
   },
 
+  _projectName(s) {
+    try {
+      return (typeof SessionDrawer !== 'undefined' && SessionDrawer._resolveCase(s)?.name) || '';
+    } catch {
+      return '';
+    }
+  },
+
   _scoreSession(s, query) {
     if (!query) return 1;
     const name = (window.app ? app.getSessionName(s) : (s.name || s.id)).toLowerCase();
     const dir = (s.workingDir || '').toLowerCase();
     const q = query.toLowerCase();
     if (name.includes(q)) return 2;
+    if (this._projectName(s).toLowerCase().includes(q)) return 1.5;
     if (dir.includes(q)) return 1;
     let ni = 0;
     for (let ci = 0; ci < dir.length && ni < q.length; ci++) { if (dir[ci] === q[ni]) ni++; }
@@ -2511,7 +2751,9 @@ const SessionSwitcher = {
 
       const dirSpan = document.createElement('span');
       dirSpan.className = 'ssm-item-dir';
-      dirSpan.textContent = this._shortDir(s.workingDir);
+      const projectName = this._projectName(s);
+      const shortDir = this._shortDir(s.workingDir);
+      dirSpan.textContent = projectName ? (shortDir ? `${projectName} · ${shortDir}` : projectName) : shortDir;
       li.appendChild(dirSpan);
 
       const meta = document.createElement('span');
@@ -12072,7 +12314,7 @@ class CodemanApp {
       // Re-render drawer if open so project groups appear even if drawer was opened before cases loaded
       if (SessionDrawer.isOpen()) SessionDrawer._renderDebounced();
       // Re-render mobile picker if open so deleted/added projects appear immediately
-      if (document.getElementById('mobileCasePickerModal')?.classList.contains('active')) this.showMobileCasePicker();
+      if (document.getElementById('mobileCasePickerModal')?.classList.contains('active')) this._renderMobileCaseList();
       console.log('[loadQuickStartCases] Loaded cases:', cases.map(c => c.name), 'lastUsedCase:', lastUsedCase);
 
       const select = document.getElementById('quickStartCase');
@@ -12083,7 +12325,7 @@ class CodemanApp {
       const isMobile = MobileDetection.getDeviceType() === 'mobile';
       const maxNameLength = isMobile ? 8 : 20; // Truncate to 8 chars on mobile
 
-      cases.forEach(c => {
+      sortCasesByName(cases).forEach(c => {
         const displayName = c.name.length > maxNameLength
           ? c.name.substring(0, maxNameLength) + '…'
           : c.name;
@@ -13883,12 +14125,16 @@ class CodemanApp {
     this._renderWorktreeCreator(false);
   }
 
-  openSessionCreator() {
+  openSessionCreator(opts = {}) {
     FeatureTracker.track('session-create-session');
-    this._sessionCreatorCaseName = null;
+    this._sessionCreatorCaseName = opts.caseName || null;
+    this._sessionCreatorAfterCreate = !!opts.afterCreate;
+    this._sessionCreatorAfterCreateVerb = opts.afterCreateVerb || 'created';
     this._sessionCreatorMode = this._runMode || 'claude';
     this._sessionCreatorCases = null;
+    this._sessionCreatorFilter = '';
     document.getElementById('sessionCreatorModal').classList.add('active');
+    this._renderSessionCreator();
     this._loadSessionCreatorCases();
   }
 
@@ -13900,9 +14146,13 @@ class CodemanApp {
     try {
       const res = await fetch('/api/cases');
       const data = await res.json();
-      this._sessionCreatorCases = Array.isArray(data) ? data : (data.cases || []);
+      this._sessionCreatorCases = sortCasesByName(Array.isArray(data) ? data : (data.cases || []));
     } catch {
       this._sessionCreatorCases = [];
+    }
+    // Drop an explicit preselection that isn't a known project
+    if (this._sessionCreatorCaseName && !this._sessionCreatorCases.some(c => c.name === this._sessionCreatorCaseName)) {
+      this._sessionCreatorCaseName = null;
     }
     // Preselect the current project. Without this the modal opens with a mode
     // already highlighted but no project, so Start is disabled and clicking it
@@ -13916,6 +14166,7 @@ class CodemanApp {
     this._renderSessionCreator();
   }
 
+  /** Render the static shell of the Session Creator (filter input survives list re-renders). */
   _renderSessionCreator() {
     const body = document.getElementById('sessionCreatorBody');
     if (!body) return;
@@ -13926,20 +14177,19 @@ class CodemanApp {
     }
     const selectedCase = this._sessionCreatorCaseName;
     const currentMode = this._sessionCreatorMode || 'claude';
+    const afterCreate = this._sessionCreatorAfterCreate && selectedCase;
     let html = '';
+    if (afterCreate) {
+      html += `<div class="session-creator-banner">Project <strong>${escapeHtml(selectedCase)}</strong> ${escapeHtml(this._sessionCreatorAfterCreateVerb || 'created')} — start a session?</div>`;
+    }
     if (cases.length === 0) {
       html += '<div class="worktree-git-loading">No projects found. Create a project first.</div>';
     } else {
-      html += '<div class="worktree-section-label">Project</div><div class="session-creator-cases">';
-      cases.forEach(c => {
-        const isSelected = c.name === selectedCase;
-        html += `<button class="session-creator-case-card${isSelected ? ' selected' : ''}" onclick="app._selectSessionCase('${escapeHtml(c.name)}')">` +
-          `<svg class="session-creator-case-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>` +
-          `<span class="session-creator-case-name">${escapeHtml(c.name)}</span>` +
-          `<svg class="worktree-session-card-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>` +
-          `</button>`;
-      });
-      html += '</div>';
+      html += '<div class="worktree-section-label">Project</div>' +
+        '<input type="search" class="case-picker-input session-creator-filter" id="sessionCreatorFilter"' +
+        ' placeholder="Filter projects (name or path, * wildcard)" aria-label="Filter projects"' +
+        ' autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">' +
+        '<div class="session-creator-cases" id="sessionCreatorCases"></div>';
     }
     html += '<div class="worktree-section-label">Run with</div><div class="worktree-mode-selector">' +
       this._modeSelectorButton('claude', 'Claude Code', currentMode, '_setSessionMode') +
@@ -13952,21 +14202,74 @@ class CodemanApp {
       (!selectedCase && cases.length > 0
         ? '<span class="session-creator-need-case">Pick a project to continue</span>'
         : '') +
-      '<button class="btn btn-secondary" onclick="app.closeSessionCreator()">Cancel</button>' +
+      `<button class="btn btn-secondary" onclick="app.closeSessionCreator()">${afterCreate ? 'Skip' : 'Cancel'}</button>` +
       `<button class="btn btn-primary" id="sessionCreatorStartBtn" onclick="app._submitCreateSession()"${!selectedCase ? ' disabled' : ''}>Start</button>` +
       '</div>';
+    // Worktrees are rarely needed here — a quiet link, never the default.
+    html += '<div class="session-creator-worktree-link">Need an isolated branch? ' +
+      '<button type="button" class="session-creator-worktree-btn" onclick="app.closeSessionCreator(); app.openWorktreeCreator();">New worktree…</button></div>';
     body['inner' + 'HTML'] = html;
+
+    const filter = body.querySelector('#sessionCreatorFilter');
+    if (filter) {
+      filter.value = this._sessionCreatorFilter || '';
+      filter.addEventListener('input', () => {
+        this._sessionCreatorFilter = filter.value;
+        this._renderSessionCreatorCaseList();
+      });
+      filter.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const cards = body.querySelectorAll('.session-creator-case-card[data-case]');
+        if (cards.length === 1) this._selectSessionCase(cards[0].dataset.case);
+      });
+    }
+    const list = body.querySelector('#sessionCreatorCases');
+    if (list) {
+      list.addEventListener('click', (e) => {
+        const card = e.target.closest('.session-creator-case-card[data-case]');
+        if (card) this._selectSessionCase(card.dataset.case);
+      });
+    }
+    this._renderSessionCreatorCaseList();
     // The project list scrolls; a preselected card below the fold looks like no
     // selection at all.
     body.querySelector('.session-creator-case-card.selected')
       ?.scrollIntoView({ block: 'nearest' });
+    if (filter && MobileDetection.getDeviceType() !== 'mobile') {
+      setTimeout(() => { try { filter.focus({ preventScroll: true }); } catch {} }, 50);
+    }
+  }
+
+  /** Re-render just the project cards of the Session Creator (sorted + filtered). */
+  _renderSessionCreatorCaseList() {
+    const list = document.getElementById('sessionCreatorCases');
+    if (!list) return;
+    const cases = this._sessionCreatorCases || [];
+    const selectedCase = this._sessionCreatorCaseName;
+    const query = this._sessionCreatorFilter || '';
+    const visible = cases.filter(c => projectFilterMatches(query, c.name, c.path));
+    let html = '';
+    visible.forEach(c => {
+      const isSelected = c.name === selectedCase;
+      const shortPath = c.path ? escapeHtml(abbreviateHomePath(c.path)) : '';
+      html += `<button type="button" class="session-creator-case-card${isSelected ? ' selected' : ''}" data-case="${escapeHtml(c.name)}">` +
+        `<svg class="session-creator-case-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>` +
+        `<span class="session-creator-case-text"><span class="session-creator-case-name">${escapeHtml(c.name)}</span>` +
+        (shortPath ? `<span class="session-creator-case-path">${shortPath}</span>` : '') + '</span>' +
+        `<svg class="worktree-session-card-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>` +
+        `</button>`;
+    });
+    if (visible.length === 0) {
+      html = '<div class="session-creator-empty">No projects match</div>';
+    }
+    list['inner' + 'HTML'] = html;
   }
 
   _selectSessionCase(caseName) {
     this._sessionCreatorCaseName = caseName;
     document.querySelectorAll('.session-creator-case-card').forEach(card => {
-      const cardMode = card.getAttribute('onclick')?.match(/_selectSessionCase\('([^']+)'\)/)?.[1];
-      card.classList.toggle('selected', cardMode === caseName);
+      card.classList.toggle('selected', card.dataset.case === caseName);
     });
     const startBtn = document.getElementById('sessionCreatorStartBtn');
     if (startBtn) startBtn.disabled = false;
@@ -15738,6 +16041,7 @@ class CodemanApp {
     const settings = this.loadAppSettingsFromStorage();
     document.getElementById('appSettingsClaudeMdPath').value = settings.defaultClaudeMdPath || '';
     document.getElementById('appSettingsDefaultDir').value = settings.defaultWorkingDir || '';
+    document.getElementById('appSettingsProjectParent').value = settings.defaultProjectParent || '';
     // Use device-aware defaults for display settings (mobile has different defaults)
     const defaults = this.getDefaultSettings();
     document.getElementById('appSettingsRalphEnabled').checked = settings.ralphTrackerEnabled ?? defaults.ralphTrackerEnabled ?? false;
@@ -16585,6 +16889,7 @@ class CodemanApp {
     const settings = {
       defaultClaudeMdPath: document.getElementById('appSettingsClaudeMdPath').value.trim(),
       defaultWorkingDir: document.getElementById('appSettingsDefaultDir').value.trim(),
+      defaultProjectParent: document.getElementById('appSettingsProjectParent').value.trim(),
       ralphTrackerEnabled: document.getElementById('appSettingsRalphEnabled').checked,
       // Header visibility settings
       showFontControls: document.getElementById('appSettingsShowFontControls').checked,
@@ -17525,6 +17830,7 @@ class CodemanApp {
     this.subagentPanelVisible = false;
     if (typeof TerminalSearch !== 'undefined') TerminalSearch.close();
     if (typeof SessionSwitcher !== 'undefined') SessionSwitcher.close();
+    if (typeof FolderBrowser !== 'undefined') FolderBrowser.close();
     if (this._boardVisible) this._hideBoardInternal();
     if (typeof BoardView !== 'undefined') BoardView._closeDetailPanelInternal();
     OverlayHistory.clear();
@@ -25126,22 +25432,41 @@ class CodemanApp {
   showMobileCasePicker(initialTab = 'projects') {
     FeatureTracker.track('mobile-case-picker');
     const modal = document.getElementById('mobileCasePickerModal');
+    // Fresh filter on every open
+    const filter = document.getElementById('casePickerFilter');
+    if (filter) {
+      filter.value = '';
+      if (!filter.dataset.listenerAdded) {
+        filter.addEventListener('input', () => this._renderMobileCaseList());
+        filter.dataset.listenerAdded = 'true';
+      }
+    }
+    this._renderMobileCaseList();
+    modal.classList.add('active');
+    // Switch to requested tab (default: projects)
+    this.switchCasePickerTab(initialTab);
+  }
+
+  /** Re-render only the project list of the picker (keeps the filter input intact). */
+  _renderMobileCaseList() {
     const listContainer = document.getElementById('mobileCaseList');
+    if (!listContainer) return;
     const select = document.getElementById('quickStartCase');
-    const currentCase = select.value;
+    const currentCase = select ? select.value : null;
+    const query = document.getElementById('casePickerFilter')?.value || '';
 
-    // Build case list HTML
-    let html = '';
     const cases = this.cases || [];
-
     // Add testcase if not in list
     const hasTestcase = cases.some(c => c.name === 'testcase');
-    const allCases = hasTestcase ? cases : [{ name: 'testcase' }, ...cases];
+    const allCases = sortCasesByName(hasTestcase ? cases : [{ name: 'testcase' }, ...cases]);
+    const visible = allCases.filter(c => projectFilterMatches(query, c.name, c.path));
 
-    for (const c of allCases) {
+    let html = '';
+    for (const c of visible) {
       const isSelected = c.name === currentCase;
       const isLinked = Boolean(c.linked);
       const escapedName = escapeHtml(c.name);
+      const shortPath = c.path ? escapeHtml(abbreviateHomePath(c.path)) : '';
       html += `
         <div class="mobile-case-item-row">
           <button class="mobile-case-item ${isSelected ? 'selected' : ''}"
@@ -25151,7 +25476,10 @@ class CodemanApp {
                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
               </svg>
             </span>
-            <span class="mobile-case-item-name">${escapedName}</span>
+            <span class="mobile-case-item-text">
+              <span class="mobile-case-item-name">${escapedName}</span>
+              ${shortPath ? `<span class="mobile-case-item-path">${shortPath}</span>` : ''}
+            </span>
             <span class="mobile-case-item-check">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                 <polyline points="20 6 9 17 4 12"/>
@@ -25167,11 +25495,10 @@ class CodemanApp {
         </div>
       `;
     }
-
+    if (visible.length === 0) {
+      html = '<div class="mobile-case-empty">No projects match</div>';
+    }
     listContainer.innerHTML = html;
-    modal.classList.add('active');
-    // Switch to requested tab (default: projects)
-    this.switchCasePickerTab(initialTab);
   }
 
   closeMobileCasePicker() {
@@ -25244,20 +25571,206 @@ class CodemanApp {
     });
     const target = document.getElementById('casePickerTab-' + tab);
     if (target) target.style.display = '';
-    // Auto-focus the first input in the tab
+    if (tab === 'new') this._initNewCaseTab();
+    // Auto-focus the first input in the tab. The projects tab starts with the
+    // filter box — skip it on mobile so the keyboard doesn't pop up on open.
+    if (tab === 'projects' && MobileDetection.getDeviceType() === 'mobile') return;
     const input = target?.querySelector('input');
     if (input) setTimeout(() => input.focus(), 50);
   }
 
+  // ─── New Project tab ──────────────────────────────────────────────────────
+
+  /** Wire the New tab inputs once and refresh the default parent folder. */
+  _initNewCaseTab() {
+    const nameEl = document.getElementById('pickerNewCaseName');
+    const parentEl = document.getElementById('pickerNewCaseParent');
+    if (!nameEl || !parentEl) return;
+    if (!nameEl.dataset.listenerAdded) {
+      nameEl.addEventListener('input', () => {
+        this._newCaseNameAuto = false;
+        this._hideNewCaseExists();
+        this._validateNewCaseName(false);
+        this._updateNewCasePreview();
+      });
+      nameEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); this.createCaseFromPicker(); }
+      });
+      parentEl.addEventListener('input', () => {
+        this._hideNewCaseExists();
+        this._updateNewCasePreview();
+      });
+      parentEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); this.createCaseFromPicker(); }
+      });
+      nameEl.dataset.listenerAdded = 'true';
+    }
+    this._updateNewCasePreview();
+    this._loadProjectParentDefault();
+  }
+
+  /** Fetch the default project parent and prefill the Location field if untouched. */
+  async _loadProjectParentDefault() {
+    try {
+      const res = await fetch('/api/fs/project-parent');
+      const data = await res.json();
+      if (!data || !data.success) return;
+      this._projectParentDefault = data.data;
+      if (data.data.home) this._homeDir = data.data.home;
+      const parentEl = document.getElementById('pickerNewCaseParent');
+      if (!parentEl) return;
+      const current = parentEl.value.trim();
+      // Only overwrite if empty or still showing the previous default
+      if (!current || current === this._newCaseParentPrefill) {
+        const display = abbreviateHomePath(data.data.path);
+        parentEl.value = display;
+        this._newCaseParentPrefill = display;
+      }
+      this._updateNewCasePreview();
+    } catch {
+      /* keep whatever the user has */
+    }
+  }
+
+  _validateNewCaseName(showEmpty) {
+    const nameEl = document.getElementById('pickerNewCaseName');
+    const errEl = document.getElementById('pickerNewCaseNameError');
+    const name = nameEl?.value.trim() || '';
+    let msg = '';
+    if (!name) {
+      if (showEmpty) msg = 'Enter a project name';
+    } else if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+      msg = 'Use only letters, numbers, hyphens and underscores';
+    }
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.hidden = !msg;
+    }
+    nameEl?.classList.toggle('invalid', !!msg);
+    return !msg && !!name;
+  }
+
+  _updateNewCasePreview() {
+    const preview = document.getElementById('pickerNewCasePreview');
+    const submit = document.getElementById('pickerNewCaseSubmit');
+    const name = document.getElementById('pickerNewCaseName')?.value.trim() || '';
+    if (this._newCaseLinkPath) {
+      if (preview) preview.textContent = 'Adds existing folder: ' + abbreviateHomePath(this._newCaseLinkPath);
+      if (submit && !submit.disabled) submit.textContent = 'Add Project';
+      return;
+    }
+    if (submit && !submit.disabled) submit.textContent = 'Create Project';
+    if (!preview) return;
+    let parent = (document.getElementById('pickerNewCaseParent')?.value.trim() || '').replace(/\/+$/, '');
+    if (!parent) parent = this._projectParentDefault ? abbreviateHomePath(this._projectParentDefault.path) : '~/codeman-cases';
+    preview.textContent = 'Creates: ' + abbreviateHomePath(expandHomePath(parent)) + '/' + (name || '<name>');
+  }
+
+  _hideNewCaseExists() {
+    const box = document.getElementById('pickerNewCaseExists');
+    if (box) box.hidden = true;
+    this._newCaseExistingPath = null;
+  }
+
+  /** Open the folder browser from the New Project tab. */
+  browseNewCaseFolder() {
+    const parentEl = document.getElementById('pickerNewCaseParent');
+    const start = this._newCaseLinkPath || parentEl?.value.trim() || this._projectParentDefault?.path || '';
+    FolderBrowser.open({
+      startPath: start,
+      title: 'Choose location',
+      onPick: (path, { asProject }) => {
+        this._hideNewCaseExists();
+        if (asProject) {
+          this._setNewCaseExisting(path);
+        } else {
+          this.clearNewCaseExisting();
+          if (parentEl) parentEl.value = abbreviateHomePath(path);
+          this._updateNewCasePreview();
+        }
+        document.getElementById('pickerNewCaseName')?.focus();
+      },
+    });
+  }
+
+  /** Switch the New tab into "add an existing folder" mode. */
+  _setNewCaseExisting(path) {
+    this._newCaseLinkPath = path;
+    const nameEl = document.getElementById('pickerNewCaseName');
+    if (nameEl && (!nameEl.value.trim() || this._newCaseNameAuto)) {
+      const base = (path.replace(/\/+$/, '').split('/').pop() || '').replace(/[^a-zA-Z0-9_-]/g, '-');
+      nameEl.value = base;
+      this._newCaseNameAuto = true;
+      this._validateNewCaseName(false);
+    }
+    const box = document.getElementById('pickerNewCaseExisting');
+    const pathEl = document.getElementById('pickerNewCaseExistingPath');
+    if (pathEl) pathEl.textContent = abbreviateHomePath(path);
+    if (box) box.hidden = false;
+    const loc = document.getElementById('pickerNewCaseLocationGroup');
+    if (loc) loc.hidden = true;
+    this._updateNewCasePreview();
+  }
+
+  /** Leave "existing folder" mode and go back to creating a new folder. */
+  clearNewCaseExisting() {
+    if (this._newCaseLinkPath && this._newCaseNameAuto) {
+      const nameEl = document.getElementById('pickerNewCaseName');
+      if (nameEl) nameEl.value = '';
+      this._newCaseNameAuto = false;
+      this._validateNewCaseName(false);
+    }
+    this._newCaseLinkPath = null;
+    const box = document.getElementById('pickerNewCaseExisting');
+    if (box) box.hidden = true;
+    const loc = document.getElementById('pickerNewCaseLocationGroup');
+    if (loc) loc.hidden = false;
+    this._updateNewCasePreview();
+  }
+
+  _resetNewCaseForm() {
+    const nameEl = document.getElementById('pickerNewCaseName');
+    if (nameEl) nameEl.value = '';
+    this._newCaseNameAuto = false;
+    this._newCaseLinkPath = null;
+    const box = document.getElementById('pickerNewCaseExisting');
+    if (box) box.hidden = true;
+    const loc = document.getElementById('pickerNewCaseLocationGroup');
+    if (loc) loc.hidden = false;
+    this._hideNewCaseExists();
+    this._validateNewCaseName(false);
+    this._updateNewCasePreview();
+  }
+
+  _setNewCaseBusy(busy, label) {
+    const btn = document.getElementById('pickerNewCaseSubmit');
+    if (!btn) return;
+    btn.disabled = busy;
+    if (busy) btn.textContent = label;
+    else btn.textContent = this._newCaseLinkPath ? 'Add Project' : 'Create Project';
+  }
+
   async createCaseFromPicker() {
     const nameEl = document.getElementById('pickerNewCaseName');
-    const name = nameEl?.value.trim();
-    if (!name) { this.showToast('Enter a project name', 'error'); nameEl?.focus(); return; }
-    const customPath = document.getElementById('pickerNewCaseCustomPath')?.value.trim() || '';
-    const btn = document.querySelector('#casePickerTab-new .case-picker-submit');
-    if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+    const name = nameEl?.value.trim() || '';
+    if (!this._validateNewCaseName(true)) { nameEl?.focus(); return; }
+    this._hideNewCaseExists();
+
+    if (this._newCaseLinkPath) {
+      await this._linkCaseFromPicker(name, this._newCaseLinkPath);
+      return;
+    }
+
+    const def = this._projectParentDefault;
+    // Empty Location = the default parent (matches the preview line)
+    const parentRaw = (document.getElementById('pickerNewCaseParent')?.value.trim() || def?.path || '')
+      .replace(/(.)\/+$/, '$1');
     const body = { name };
-    if (customPath) body.customPath = customPath;
+    // A default that resolved to ~/codeman-cases keeps the native-case behaviour
+    const isCasesDirDefault = def && def.source === 'cases-dir' && expandHomePath(parentRaw) === def.path;
+    if (parentRaw && !isCasesDirDefault) body.parentDir = parentRaw;
+
+    this._setNewCaseBusy(true, 'Creating…');
     try {
       const res = await fetch('/api/cases', {
         method: 'POST',
@@ -25266,18 +25779,69 @@ class CodemanApp {
       });
       const data = await res.json();
       if (data.success) {
-        this.closeMobileCasePicker();
-        await this.loadQuickStartCases(name);
-        await this.saveLastUsedCase(name);
-        this.showToast(`Project "${name}" created`, 'success');
+        this._resetNewCaseForm();
+        await this._afterProjectCreated(name, 'created');
+      } else if (data.errorCode === 'ALREADY_EXISTS' && body.parentDir) {
+        const prefix = 'Folder already exists: ';
+        const existing = typeof data.error === 'string' && data.error.startsWith(prefix)
+          ? data.error.slice(prefix.length) : null;
+        this._newCaseExistingPath = existing;
+        const box = document.getElementById('pickerNewCaseExists');
+        const msg = document.getElementById('pickerNewCaseExistsMsg');
+        if (msg) msg.textContent = existing ? `${abbreviateHomePath(existing)} already exists.` : (data.error || 'Folder already exists.');
+        if (box) box.hidden = false;
+        const linkBtn = box?.querySelector('.picker-new-exists-link');
+        if (linkBtn) linkBtn.hidden = !existing;
       } else {
         this.showToast(data.error || 'Failed to create project', 'error');
       }
     } catch (err) {
       this.showToast('Failed to create project: ' + err.message, 'error');
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'Create Project'; }
+      this._setNewCaseBusy(false);
     }
+  }
+
+  /** "Open it as project instead" after a Folder-already-exists error. */
+  async linkExistingFromPicker() {
+    const path = this._newCaseExistingPath;
+    const name = document.getElementById('pickerNewCaseName')?.value.trim() || '';
+    if (!path || !this._validateNewCaseName(true)) return;
+    await this._linkCaseFromPicker(name, path);
+  }
+
+  async _linkCaseFromPicker(name, path) {
+    this._setNewCaseBusy(true, 'Adding…');
+    try {
+      const res = await fetch('/api/cases/link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, path }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        this._resetNewCaseForm();
+        await this._afterProjectCreated(name, 'added');
+      } else {
+        this.showToast(data.error || 'Failed to add project', 'error');
+      }
+    } catch (err) {
+      this.showToast('Failed to add project: ' + err.message, 'error');
+    } finally {
+      this._setNewCaseBusy(false);
+    }
+  }
+
+  /**
+   * Shared post-create step for New / link / clone: refresh the project list,
+   * select the new project and offer to start a session in it (Skip = close).
+   */
+  async _afterProjectCreated(name, verb = 'created') {
+    this.closeMobileCasePicker();
+    await this.loadQuickStartCases(name);
+    if (name) await this.saveLastUsedCase(name);
+    this.showToast(name ? `Project "${name}" ${verb}` : `Project ${verb}`, 'success');
+    if (name) this.openSessionCreator({ caseName: name, afterCreate: true, afterCreateVerb: verb });
   }
 
   async cloneRepoFromPicker() {
@@ -25294,10 +25858,7 @@ class CodemanApp {
       const data = await res.json();
       if (data.success) {
         const name = data.data?.case?.name;
-        this.closeMobileCasePicker();
-        await this.loadQuickStartCases(name);
-        if (name) await this.saveLastUsedCase(name);
-        this.showToast(`Cloned "${name}" successfully`, 'success');
+        await this._afterProjectCreated(name, 'cloned');
       } else {
         this.showToast(data.error || 'Clone failed', 'error');
       }
@@ -27569,13 +28130,7 @@ const SessionDrawer = {
     const searchQ = this._searchQuery;
     for (const s of allSessions) {
       // Filter by search query in agents view too
-      if (searchQ) {
-        const name = (app.getSessionName(s) || '').toLowerCase();
-        const dir = (s.workingDir || '').toLowerCase();
-        const agentName = (s.agentProfile?.displayName || '').toLowerCase();
-        const role = (s.agentProfile?.role || '').toLowerCase();
-        if (!name.includes(searchQ) && !dir.includes(searchQ) && !agentName.includes(searchQ) && !role.includes(searchQ)) continue;
-      }
+      if (searchQ && !this._sessionMatchesQuery(s, searchQ, { includeAgent: true })) continue;
       if (s.agentProfile && s.agentProfile.agentId) {
         const aid = s.agentProfile.agentId;
         if (!agentSessionMap.has(aid)) agentSessionMap.set(aid, []);
@@ -27822,11 +28377,7 @@ const SessionDrawer = {
     for (const id of (app.sessionOrder || [])) {
       const s = app.sessions.get(id);
       if (!s) continue;
-      if (searchQ) {
-        const name = (app.getSessionName(s) || '').toLowerCase();
-        const dir  = (s.workingDir || '').toLowerCase();
-        if (!name.includes(searchQ) && !dir.includes(searchQ)) continue;
-      }
+      if (searchQ && !this._sessionMatchesQuery(s, searchQ)) continue;
       currentIds.add(id);
     }
 
@@ -28018,11 +28569,7 @@ const SessionDrawer = {
       const s = app.sessions.get(id);
       if (!s) continue;
       // Filter by search query — skip non-matching sessions
-      if (searchQ) {
-        const name = (app.getSessionName(s) || '').toLowerCase();
-        const dir  = (s.workingDir || '').toLowerCase();
-        if (!name.includes(searchQ) && !dir.includes(searchQ)) continue;
-      }
+      if (searchQ && !this._sessionMatchesQuery(s, searchQ)) continue;
       const caseObj = resolveCase(s);
       const groupKey = caseObj ? caseObj.name : '__ungrouped__';
       if (!groups.has(groupKey)) {
@@ -28164,6 +28711,25 @@ const SessionDrawer = {
     list.appendChild(footer);
 
     this._lastRenderedViewMode = 'sessions';
+  },
+
+  /**
+   * Drawer search predicate (shared by _render, _tryIncrementalUpdate and the
+   * agents view so they never disagree): matches the session display name, its
+   * working dir or its resolved project name. `q` must already be lowercased.
+   */
+  _sessionMatchesQuery(s, q, { includeAgent = false } = {}) {
+    if (!q) return true;
+    const name = (app.getSessionName(s) || '').toLowerCase();
+    if (name.includes(q)) return true;
+    if ((s.workingDir || '').toLowerCase().includes(q)) return true;
+    const caseName = (this._resolveCase(s)?.name || '').toLowerCase();
+    if (caseName && caseName.includes(q)) return true;
+    if (includeAgent) {
+      if ((s.agentProfile?.displayName || '').toLowerCase().includes(q)) return true;
+      if ((s.agentProfile?.role || '').toLowerCase().includes(q)) return true;
+    }
+    return false;
   },
 
   /** Resolve the best-matching case for a session (mirrors the resolveCase closure in _render()) */

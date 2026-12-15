@@ -218,6 +218,12 @@ export const CreateCaseSchema = z.object({
     .regex(/^[a-zA-Z0-9_-]+$/, 'Invalid case name format. Use only letters, numbers, hyphens, underscores.'),
   description: z.string().max(1000).optional(),
   customPath: safePathOrTildeSchema.optional(),
+  /**
+   * Parent folder for the new project. When given, the project is always created
+   * at `<parentDir>/<name>` (no exists-heuristic, unlike `customPath`).
+   * Mutually exclusive with `customPath`.
+   */
+  parentDir: safePathOrTildeSchema.optional(),
 });
 
 // ========== Quick Start ==========
@@ -336,6 +342,7 @@ export const SettingsUpdateSchema = z
     // Paths
     defaultClaudeMdPath: z.string().max(500).optional(),
     defaultWorkingDir: z.string().max(500).optional(),
+    defaultProjectParent: z.string().max(500).optional(),
     lastUsedCase: z.string().max(200).optional(),
     // Feature toggles
     ralphTrackerEnabled: z.boolean().optional(),

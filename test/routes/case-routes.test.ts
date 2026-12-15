@@ -7,7 +7,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createRouteTestHarness, type RouteTestHarness } from './_route-test-utils.js';
-import { registerCaseRoutes } from '../../src/web/routes/case-routes.js';
+import { registerCaseRoutes, resolveDefaultProjectParent } from '../../src/web/routes/case-routes.js';
+import { SettingsUpdateSchema, CreateCaseSchema } from '../../src/web/schemas.js';
 
 // Mock filesystem modules
 vi.mock('node:fs', async (importOriginal) => {
@@ -32,6 +33,11 @@ vi.mock('node:fs/promises', () => ({
       throw err;
     }),
     writeFile: vi.fn(async () => {}),
+    realpath: vi.fn(async (p: string) => p),
+    stat: vi.fn(async () => ({ isDirectory: () => true })),
+    access: vi.fn(async () => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    }),
   },
 }));
 
@@ -46,6 +52,7 @@ vi.mock('../../src/hooks-config.js', () => ({
 // Import mocked modules for test control
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import { homedir } from 'node:os';
 
 const mockedExistsSync = vi.mocked(existsSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
@@ -54,6 +61,10 @@ const mockedRmSync = vi.mocked(rmSync);
 const mockedStatSync = vi.mocked(statSync);
 const mockedReaddir = vi.mocked(fs.readdir);
 const mockedReadFile = vi.mocked(fs.readFile);
+const mockedWriteFile = vi.mocked(fs.writeFile);
+const mockedRealpath = vi.mocked(fs.realpath);
+const mockedStat = vi.mocked(fs.stat);
+const mockedAccess = vi.mocked(fs.access);
 
 describe('case-routes', () => {
   let harness: RouteTestHarness;
@@ -65,6 +76,9 @@ describe('case-routes', () => {
     // Default: existsSync returns false, readFile throws ENOENT
     mockedExistsSync.mockReturnValue(false);
     mockedReadFile.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    mockedRealpath.mockImplementation((async (p: string) => p) as never);
+    mockedStat.mockResolvedValue({ isDirectory: () => true } as never);
+    mockedAccess.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
   });
 
   afterEach(async () => {
@@ -841,5 +855,300 @@ describe('case-routes', () => {
       });
       expect(res.headers['cache-control']).toContain('no-store');
     });
+  });
+
+  // ========== Project picker additions ==========
+
+  describe('GET /api/cases ordering', () => {
+    it('returns native and linked cases sorted case-insensitively by name', async () => {
+      mockedReaddir.mockResolvedValue([
+        { name: 'zeta', isDirectory: () => true },
+        { name: 'Alpha', isDirectory: () => true },
+      ] as never);
+      mockedReadFile.mockImplementation((async (filePath: string) => {
+        if (filePath.includes('linked-cases.json')) return JSON.stringify({ beta: '/home/user/sources/beta' });
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }) as never);
+      mockedExistsSync.mockImplementation((p) => String(p) === '/home/user/sources/beta');
+
+      const res = await harness.app.inject({ method: 'GET', url: '/api/cases' });
+      const body = JSON.parse(res.body);
+      expect(body.map((c: { name: string }) => c.name)).toEqual(['Alpha', 'beta', 'zeta']);
+    });
+  });
+
+  describe('POST /api/cases with parentDir', () => {
+    it('creates <parentDir>/<name> and registers it as linked', async () => {
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: '/api/cases',
+        payload: { name: 'newproj', parentDir: '/home/user/sources' },
+      });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data.case.path).toBe('/home/user/sources/newproj');
+      expect(mockedMkdirSync).toHaveBeenCalledWith('/home/user/sources/newproj', { recursive: true });
+      const linkedWrite = mockedWriteFile.mock.calls.find((c) => String(c[0]).includes('linked-cases.json'));
+      expect(JSON.parse(String(linkedWrite?.[1]))).toEqual({ newproj: '/home/user/sources/newproj' });
+    });
+
+    it('returns ALREADY_EXISTS with the folder path when the target exists', async () => {
+      mockedExistsSync.mockImplementation((p) => String(p) === '/home/user/sources/dup');
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: '/api/cases',
+        payload: { name: 'dup', parentDir: '/home/user/sources' },
+      });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(false);
+      expect(body.errorCode).toBe('ALREADY_EXISTS');
+      expect(body.error).toBe('Folder already exists: /home/user/sources/dup');
+      expect(mockedMkdirSync).not.toHaveBeenCalled();
+    });
+
+    it('returns ALREADY_EXISTS when a native case with the same name exists (no overwrite)', async () => {
+      mockedExistsSync.mockImplementation((p) => /codeman-cases\/api$/.test(String(p)));
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: '/api/cases',
+        payload: { name: 'api', parentDir: '/home/user/sources' },
+      });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(false);
+      expect(body.errorCode).toBe('ALREADY_EXISTS');
+      expect(body.error).toBe('A project named "api" already exists');
+      expect(mockedMkdirSync).not.toHaveBeenCalled();
+      expect(mockedWriteFile.mock.calls.some((c) => String(c[0]).includes('linked-cases.json'))).toBe(false);
+    });
+
+    it('returns ALREADY_EXISTS when the name is already linked elsewhere (no overwrite)', async () => {
+      mockedReadFile.mockImplementation((async (p: string) => {
+        if (String(p).includes('linked-cases.json')) {
+          return JSON.stringify({ api: { path: '/home/user/work/api', orchestrationEnabled: true } });
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }) as never);
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: '/api/cases',
+        payload: { name: 'api', parentDir: '/home/user/sources' },
+      });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(false);
+      expect(body.errorCode).toBe('ALREADY_EXISTS');
+      expect(body.error).toBe('A project named "api" already exists');
+      expect(mockedMkdirSync).not.toHaveBeenCalled();
+      expect(mockedWriteFile.mock.calls.some((c) => String(c[0]).includes('linked-cases.json'))).toBe(false);
+    });
+
+    it('rejects parentDir combined with customPath', async () => {
+      const res = await harness.app.inject({
+        method: 'POST',
+        url: '/api/cases',
+        payload: { name: 'x', parentDir: '/home/user/sources', customPath: '/home/user/other' },
+      });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(false);
+      expect(body.errorCode).toBe('INVALID_INPUT');
+    });
+  });
+
+  describe('GET /api/fs/dirs', () => {
+    it('lists only directories, sorted, hiding dot-dirs by default', async () => {
+      mockedReaddir.mockResolvedValue([
+        { name: 'zed', isDirectory: () => true, isSymbolicLink: () => false },
+        { name: '.hidden', isDirectory: () => true, isSymbolicLink: () => false },
+        { name: 'file.txt', isDirectory: () => false, isSymbolicLink: () => false },
+        { name: 'Apple', isDirectory: () => true, isSymbolicLink: () => false },
+      ] as never);
+      mockedAccess.mockImplementation((async (p: string) => {
+        if (p === '/srv/work/zed/.git') return;
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }) as never);
+
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/srv/work' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data.path).toBe('/srv/work');
+      expect(body.data.parent).toBe('/srv');
+      expect(body.data.entries).toEqual([
+        { name: 'Apple', path: '/srv/work/Apple', isGitRepo: false },
+        { name: 'zed', path: '/srv/work/zed', isGitRepo: true },
+      ]);
+    });
+
+    it('includes dot-dirs when showHidden=true', async () => {
+      mockedReaddir.mockResolvedValue([
+        { name: '.config', isDirectory: () => true, isSymbolicLink: () => false },
+      ] as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/srv&showHidden=true' });
+      const body = JSON.parse(res.body);
+      expect(body.data.entries.map((e: { name: string }) => e.name)).toEqual(['.config']);
+    });
+
+    it('caps at 1000 entries and only runs fs checks for the returned slice', async () => {
+      const dirents = Array.from({ length: 5000 }, (_, i) => ({
+        name: `d${String(i).padStart(4, '0')}`,
+        isDirectory: () => true,
+        isSymbolicLink: () => false,
+      }));
+      mockedReaddir.mockResolvedValue(dirents.reverse() as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/srv/big' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data.truncated).toBe(true);
+      expect(body.data.entries).toHaveLength(1000);
+      expect(body.data.entries[0].name).toBe('d0000');
+      expect(body.data.entries[999].name).toBe('d0999');
+      expect(mockedAccess.mock.calls.length).toBeLessThanOrEqual(1000);
+    });
+
+    it('returns parent null at the filesystem root', async () => {
+      mockedReaddir.mockResolvedValue([] as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/' });
+      expect(JSON.parse(res.body).data.parent).toBeNull();
+    });
+
+    it('returns NOT_FOUND for a missing folder', async () => {
+      mockedRealpath.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/nope' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(false);
+      expect(body.errorCode).toBe('NOT_FOUND');
+    });
+
+    it('reports permission errors', async () => {
+      mockedReaddir.mockRejectedValue(Object.assign(new Error('EACCES'), { code: 'EACCES' }));
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/root' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(false);
+      expect(body.error).toBe('Permission denied: /root');
+    });
+
+    it('rejects relative paths and shell metacharacters', async () => {
+      for (const bad of ['relative/dir', '/tmp/$(whoami)', '/tmp/../etc']) {
+        const res = await harness.app.inject({
+          method: 'GET',
+          url: '/api/fs/dirs?path=' + encodeURIComponent(bad),
+        });
+        expect(JSON.parse(res.body).errorCode).toBe('INVALID_INPUT');
+      }
+    });
+
+    it('rejects a path that is not a directory', async () => {
+      mockedStat.mockResolvedValue({ isDirectory: () => false } as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=/etc/hosts' });
+      expect(JSON.parse(res.body).errorCode).toBe('INVALID_INPUT');
+    });
+
+    it('lists the default project parent when no path is given', async () => {
+      mockedReadFile.mockImplementation((async (filePath: string) => {
+        if (filePath.endsWith('settings.json')) return JSON.stringify({ defaultProjectParent: '/srv/projects' });
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }) as never);
+      mockedReaddir.mockResolvedValue([] as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data.path).toBe('/srv/projects');
+      expect(mockedReaddir).toHaveBeenCalledWith('/srv/projects', expect.anything());
+    });
+
+    it('expands a leading ~/ to the home directory', async () => {
+      mockedReaddir.mockResolvedValue([] as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/dirs?path=' + encodeURIComponent('~/x') });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data.path).toBe(`${homedir()}/x`);
+      expect(mockedRealpath).toHaveBeenCalledWith(`${homedir()}/x`);
+    });
+  });
+
+  describe('resolveDefaultProjectParent', () => {
+    const base = { casesDir: '/home/u/codeman-cases', home: '/home/u' };
+
+    it('prefers an existing setting (tilde expanded)', async () => {
+      const r = await resolveDefaultProjectParent({
+        ...base,
+        settingParent: '~/code',
+        linkedPaths: ['/home/u/sources/a'],
+        isDir: async () => true,
+      });
+      expect(r).toEqual({ path: '/home/u/code', source: 'setting' });
+    });
+
+    it('derives the most common parent of linked projects, ignoring casesDir and missing paths', async () => {
+      const existing = new Set(['/home/u/sources/a', '/home/u/sources/b', '/home/u/other/c']);
+      const r = await resolveDefaultProjectParent({
+        ...base,
+        settingParent: '/does/not/exist',
+        linkedPaths: [
+          '/home/u/sources/a',
+          '/home/u/sources/b',
+          '/home/u/other/c',
+          '/home/u/codeman-cases/x',
+          '/home/u/codeman-cases/y',
+          '/home/u/gone/d',
+          '/home/u/gone/e',
+          '/home/u/gone/f',
+        ],
+        isDir: async (p) => existing.has(p) || p.startsWith('/home/u/codeman-cases/'),
+      });
+      expect(r).toEqual({ path: '/home/u/sources', source: 'derived' });
+    });
+
+    it('falls back to ~/sources, then casesDir', async () => {
+      const withSources = await resolveDefaultProjectParent({
+        ...base,
+        linkedPaths: [],
+        isDir: async (p) => p === '/home/u/sources',
+      });
+      expect(withSources).toEqual({ path: '/home/u/sources', source: 'fallback' });
+
+      const none = await resolveDefaultProjectParent({ ...base, linkedPaths: [], isDir: async () => false });
+      expect(none).toEqual({ path: '/home/u/codeman-cases', source: 'cases-dir' });
+    });
+  });
+
+  describe('GET /api/fs/project-parent', () => {
+    it('returns the configured setting when it is an existing directory', async () => {
+      mockedReadFile.mockImplementation((async (filePath: string) => {
+        if (filePath.endsWith('settings.json')) return JSON.stringify({ defaultProjectParent: '/srv/projects' });
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }) as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/project-parent' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data.path).toBe('/srv/projects');
+      expect(body.data.source).toBe('setting');
+      expect(typeof body.data.home).toBe('string');
+    });
+
+    it('derives the parent from linked-cases.json when no setting is configured', async () => {
+      mockedReadFile.mockImplementation((async (filePath: string) => {
+        if (filePath.endsWith('linked-cases.json')) {
+          return JSON.stringify({ a: '/srv/code/a', b: { path: '/srv/code/b' }, c: '/opt/c' });
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }) as never);
+      const res = await harness.app.inject({ method: 'GET', url: '/api/fs/project-parent' });
+      const body = JSON.parse(res.body);
+      expect(body.success).toBe(true);
+      expect(body.data).toEqual({ path: '/srv/code', source: 'derived', home: homedir() });
+    });
+  });
+});
+
+describe('project picker schemas', () => {
+  it('SettingsUpdateSchema accepts defaultProjectParent', () => {
+    expect(SettingsUpdateSchema.safeParse({ defaultProjectParent: '~/sources' }).success).toBe(true);
+    expect(SettingsUpdateSchema.safeParse({ defaultProjectParent: '' }).success).toBe(true);
+  });
+
+  it('CreateCaseSchema expands a tilde parentDir and rejects unsafe ones', () => {
+    const ok = CreateCaseSchema.safeParse({ name: 'p', parentDir: '~/sources' });
+    expect(ok.success).toBe(true);
+    expect(ok.success && ok.data.parentDir?.startsWith('/')).toBe(true);
+    expect(CreateCaseSchema.safeParse({ name: 'p', parentDir: '/tmp/$(id)' }).success).toBe(false);
   });
 });
