@@ -499,7 +499,7 @@
             <select id="quickStartCase" class="toolbar-select" title="Select project">
               <option value="testcase">testcase</option>
             </select>
-            <button class="btn-case-add" onclick="app.showCreateCaseModal()" title="Create new project">+</button>
+            <button class="btn-case-add" onclick="app.showMobileCasePicker('new')" title="Create new project">+</button>
             <button class="btn-case-settings" onclick="app.toggleCaseSettings()" title="Project settings">&#x2699;</button>
             <div class="case-settings-popover hidden" id="caseSettingsPopover">
               <label class="checkbox-inline">
@@ -1370,6 +1370,11 @@
               <input type="text" id="appSettingsDefaultDir" placeholder="~/projects">
               <span class="form-hint">Default directory for new sessions.</span>
             </div>
+            <div class="form-row">
+              <label>Default project parent folder</label>
+              <input type="text" id="appSettingsProjectParent" placeholder="~/sources">
+              <span class="form-hint">New projects are created here. Empty = auto (most common parent of your projects).</span>
+            </div>
           </div>
           <!-- Notifications Tab -->
           <div class="modal-tab-content hidden" id="settings-notifications">
@@ -1875,6 +1880,11 @@
         <div class="mobile-case-picker-body">
           <!-- My Projects tab -->
           <div class="case-picker-tab-content" id="casePickerTab-projects">
+            <div class="case-picker-filter-wrap">
+              <input class="case-picker-input case-picker-filter" type="search" id="casePickerFilter"
+                     placeholder="Filter projects (name or path, * wildcard)" aria-label="Filter projects"
+                     autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            </div>
             <div class="mobile-case-list" id="mobileCaseList">
               <!-- Cases populated by JS -->
             </div>
@@ -1883,18 +1893,34 @@
           <div class="case-picker-tab-content" id="casePickerTab-new" style="display:none">
             <div class="case-picker-form">
               <div class="case-picker-form-group">
-                <label class="case-picker-form-label">Project name</label>
+                <label class="case-picker-form-label" for="pickerNewCaseName">Project name</label>
                 <input class="case-picker-input" type="text" id="pickerNewCaseName" placeholder="my-project"
                        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+                <span class="case-picker-form-error" id="pickerNewCaseNameError" hidden></span>
               </div>
-              <div class="case-picker-form-group">
-                <label class="case-picker-form-label">Custom folder (optional)</label>
-                <input class="case-picker-input" type="text" id="pickerNewCaseCustomPath"
-                       placeholder="/home/you/projects/my-project"
-                       autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
-                <span class="case-picker-form-hint">Leave blank to use ~/codeman-cases/. Parent folder (e.g. ~/sources) or full path (e.g. ~/sources/my-project).</span>
+              <div class="case-picker-form-group" id="pickerNewCaseLocationGroup">
+                <label class="case-picker-form-label" for="pickerNewCaseParent">Location</label>
+                <div class="picker-new-location-row">
+                  <input class="case-picker-input" type="text" id="pickerNewCaseParent" placeholder="~/sources"
+                         autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+                  <button type="button" class="picker-new-browse" id="pickerNewCaseBrowse"
+                          onclick="app.browseNewCaseFolder()">Browse…</button>
+                </div>
               </div>
-              <button class="case-picker-submit" onclick="app.createCaseFromPicker()">Create Project</button>
+              <div class="case-picker-form-group picker-new-existing" id="pickerNewCaseExisting" hidden>
+                <label class="case-picker-form-label">Existing folder</label>
+                <div class="picker-new-existing-row">
+                  <span class="picker-new-existing-path" id="pickerNewCaseExistingPath"></span>
+                  <button type="button" class="picker-new-existing-clear" onclick="app.clearNewCaseExisting()"
+                          aria-label="Create a new folder instead" title="Create a new folder instead">&times;</button>
+                </div>
+              </div>
+              <div class="picker-new-preview" id="pickerNewCasePreview"></div>
+              <div class="picker-new-exists" id="pickerNewCaseExists" hidden>
+                <span id="pickerNewCaseExistsMsg"></span>
+                <button type="button" class="picker-new-exists-link" onclick="app.linkExistingFromPicker()">Open it as project instead</button>
+              </div>
+              <button class="case-picker-submit" id="pickerNewCaseSubmit" onclick="app.createCaseFromPicker()">Create Project</button>
             </div>
           </div>
           <!-- Clone from Git tab -->
@@ -1909,6 +1935,31 @@
               <button class="case-picker-submit" onclick="app.cloneRepoFromPicker()">Clone &amp; Open</button>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Folder Browser (used by the New Project tab) -->
+    <div class="modal folder-browser-modal" id="folderBrowserModal">
+      <div class="modal-backdrop" onclick="FolderBrowser.close()"></div>
+      <div class="modal-content folder-browser-content" role="dialog" aria-modal="true" aria-labelledby="folderBrowserTitle">
+        <div class="modal-header">
+          <h3 id="folderBrowserTitle">Choose folder</h3>
+          <button class="modal-close" onclick="FolderBrowser.close()" aria-label="Close folder browser">&times;</button>
+        </div>
+        <div class="folder-browser-nav">
+          <button type="button" class="folder-browser-navbtn" id="folderBrowserUp" title="Parent folder">&#8593; Up</button>
+          <button type="button" class="folder-browser-navbtn" id="folderBrowserHome" title="Home folder">Home</button>
+          <label class="folder-browser-hidden-toggle"><input type="checkbox" id="folderBrowserShowHidden"> Show hidden</label>
+        </div>
+        <div class="folder-browser-crumbs" id="folderBrowserCrumbs"></div>
+        <input class="case-picker-input folder-browser-path" type="text" id="folderBrowserPath"
+               placeholder="Type a path and press Enter" aria-label="Folder path"
+               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
+        <div class="folder-browser-list" id="folderBrowserList"></div>
+        <div class="folder-browser-actions">
+          <button type="button" class="btn btn-secondary" id="folderBrowserOpenExisting">Open existing folder as project</button>
+          <button type="button" class="btn btn-primary" id="folderBrowserUseParent">Use this folder as parent</button>
         </div>
       </div>
     </div>
@@ -2261,7 +2312,7 @@
         type="search"
         id="sessionDrawerSearch"
         class="session-drawer-search"
-        placeholder="Search sessions…"
+        placeholder="Search sessions or projects…"
         autocomplete="off"
         autocorrect="off"
         autocapitalize="off"
@@ -2270,9 +2321,9 @@
     </div>
     <div class="session-drawer-list" id="sessionDrawerList"></div>
     <div class="session-drawer-footer">
-      <button class="session-drawer-new-btn" onclick="SessionDrawer.close(); app.openNewPicker();">
+      <button class="session-drawer-new-btn" onclick="SessionDrawer.close(); app.openSessionCreator();">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        New Session or Worktree
+        New Session
       </button>
     </div>
   </div>

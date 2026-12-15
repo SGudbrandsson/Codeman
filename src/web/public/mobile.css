@@ -3419,3 +3419,26 @@ html.mobile-init .file-browser-panel {
 .compose-action-sheet.arming .compose-action-cancel {
   pointer-events: none;
 }
+
+/* ── Project pickers (New Project / folder browser / session creator) ── */
+@media (max-width: 768px) {
+  /* Folder browser: bottom sheet with comfortable touch targets */
+  #folderBrowserModal { align-items: flex-end; }
+  .folder-browser-content {
+    width: 100%;
+    max-width: none;
+    max-height: 85dvh;
+    border-radius: 16px 16px 0 0;
+  }
+  .folder-browser-navbtn,
+  .picker-new-browse { min-height: 44px; }
+  .folder-browser-entry { min-height: 48px; }
+  .folder-browser-actions .btn { flex: 1 1 100%; min-height: 44px; }
+  .folder-browser-crumb { padding: 6px 4px; }
+
+  .mobile-case-item { min-height: 48px; }
+
+  /* Show more projects in the session creator */
+  .session-creator-cases { max-height: min(50dvh, 420px); }
+  .session-creator-case-card { min-height: 44px; }
+}
