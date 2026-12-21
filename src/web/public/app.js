@@ -14182,10 +14182,13 @@ class CodemanApp {
     if (afterCreate) {
       html += `<div class="session-creator-banner">Project <strong>${escapeHtml(selectedCase)}</strong> ${escapeHtml(this._sessionCreatorAfterCreateVerb || 'created')} — start a session?</div>`;
     }
+    const newProjectBtn = '<button type="button" class="session-creator-new-project-btn"' +
+      ' onclick="app.closeSessionCreator(); app.showMobileCasePicker(\'new\');">+ New project</button>';
     if (cases.length === 0) {
-      html += '<div class="worktree-git-loading">No projects found. Create a project first.</div>';
+      html += '<div class="worktree-git-loading session-creator-empty">No projects found. Create a project first.' +
+        newProjectBtn + '</div>';
     } else {
-      html += '<div class="worktree-section-label">Project</div>' +
+      html += '<div class="worktree-section-label session-creator-project-label">Project' + newProjectBtn + '</div>' +
         '<input type="search" class="case-picker-input session-creator-filter" id="sessionCreatorFilter"' +
         ' placeholder="Filter projects (name or path, * wildcard)" aria-label="Filter projects"' +
         ' autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">' +

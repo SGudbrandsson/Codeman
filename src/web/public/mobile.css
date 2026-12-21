@@ -1497,11 +1497,6 @@ html.mobile-init .file-browser-panel {
     padding: 6px 14px;
   }
 
-  /* Add case button - compact (keeping for when shown via menu) */
-  .btn-case-add {
-    display: none !important;
-  }
-
   .btn-case-settings {
     display: none !important;
   }
@@ -1588,33 +1583,6 @@ html.mobile-init .file-browser-panel {
   /* LEGACY: Hide old toolbar select (no longer used on mobile) */
   .toolbar-select {
     display: none !important;
-  }
-
-  /* Keep btn-case-add styling for tablet/future use */
-  .toolbar .btn-case-add {
-    min-width: 26px !important;
-    max-width: 26px !important;
-    width: 26px !important;
-    min-height: 26px !important;
-    max-height: 26px !important;
-    height: 26px !important;
-    padding: 0 !important;
-    font-size: 0.9rem;
-    font-weight: bold;
-    display: inline-flex !important;
-    align-items: center;
-    justify-content: center;
-    line-height: 1;
-    border-radius: 4px;
-    background: transparent;
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    color: #9ca3af;
-  }
-
-  .btn-case-add:hover,
-  .btn-case-add:active {
-    background: rgba(255, 255, 255, 0.1);
-    color: #fff;
   }
 
   /* Panels on mobile - full width, positioned above toolbar, visibility controlled by JS */
@@ -3441,4 +3409,19 @@ html.mobile-init .file-browser-panel {
   /* Show more projects in the session creator */
   .session-creator-cases { max-height: min(50dvh, 420px); }
   .session-creator-case-card { min-height: 44px; }
+  .session-creator-new-project-btn { min-height: 44px; padding: 0 4px; }
+
+  /* "Run with" mode selector: 5 buttons don't fit one row — tidy grid, 44px targets */
+  #sessionCreatorBody .worktree-mode-selector,
+  #worktreeCreatorBody .worktree-mode-selector {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+    gap: 8px;
+  }
+  #sessionCreatorBody .worktree-mode-btn,
+  #worktreeCreatorBody .worktree-mode-btn {
+    min-height: 44px;
+    justify-content: center;
+    padding: 8px 10px;
+  }
 }
