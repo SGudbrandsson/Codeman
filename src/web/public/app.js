@@ -242,10 +242,17 @@ function stripFrontmatter(text) {
  * SECURITY: All user/assistant text is HTML-escaped via esc() before processing.
  * Link hrefs are protocol-validated (only http/https/relative allowed).
  * The resulting HTML is safe to set via innerHTML on .tv-markdown elements.
+ * List items are indentation-aware: lines indented to an item's content column
+ * belong to that item and are rendered recursively (nested lists, fenced code,
+ * continuation paragraphs end up inside the <li>).
  * @param {string} text
+ * @param {{tight?: boolean, depth?: number}} [opts] internal: `tight` drops the
+ *   <p> wrapper around paragraphs (tight list item bodies); `depth` bounds recursion.
  * @returns {string} HTML string
  */
-function renderMarkdown(text) {
+function renderMarkdown(text, opts) {
+  const tight = !!(opts && opts.tight);
+  const depth = (opts && opts.depth) || 0;
   function esc(s) {
     return s
       .replace(/&/g, '&amp;')
@@ -264,20 +271,35 @@ function renderMarkdown(text) {
     return url;
   }
 
-  const lines = text.split('\n');
+  // List item marker: up to 3 spaces indent, bullet or `N.` / `N)`, at least one space.
+  // Groups: 1 indent, 2 marker, 3 spaces after marker, 4 item text.
+  const LIST_RE = /^( {0,3})([-*+]|\d+[.)])( +)(.*)$/;
+  const FENCE_RE = /^ {0,3}```/;
+  // Expand leading tabs (4 columns) so indentation can be measured and sliced.
+  function expandIndent(l) {
+    return l.replace(/^[ \t]+/, ws => ws.replace(/\t/g, '    '));
+  }
+  function indentOf(l) {
+    return l.match(/^ */)[0].length;
+  }
+
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    if (/^```/.test(line)) {
-      const lang = line.slice(3).trim();
+    // Fenced code block (opening fence may be indented 0-3 spaces; that indent
+    // is stripped from the code lines, as in CommonMark)
+    if (FENCE_RE.test(line)) {
+      const fenceIndent = indentOf(line);
+      const lang = line.trim().slice(3).trim();
       const codeLines = [];
       i++;
-      while (i < lines.length && !/^```/.test(lines[i])) {
-        codeLines.push(lines[i]);
+      while (i < lines.length && !FENCE_RE.test(lines[i])) {
+        const cl = lines[i];
+        codeLines.push(cl.slice(Math.min(fenceIndent, indentOf(cl))));
         i++;
       }
       const numberedLines = codeLines.map(l => '<span class="tv-code-line">' + esc(l) + '</span>').join('');
@@ -311,27 +333,61 @@ function renderMarkdown(text) {
       continue;
     }
 
-    // Unordered list
-    if (/^[-*+] /.test(line)) {
-      out.push('<ul>');
-      while (i < lines.length && /^[-*+] /.test(lines[i])) {
-        out.push('<li>' + inlineMarkdown(esc(lines[i].replace(/^[-*+] /, '')), safeHref, esc) + '</li>');
+    // List (unordered or ordered). Each item owns the following lines that are
+    // blank or indented to its content column; that body is dedented and rendered
+    // recursively. A list continues across blank lines while the next non-blank
+    // line is a sibling marker of the same kind (bullet vs number).
+    // Ordered items use <li value="N"> with the item's literal number.
+    const listMatch = line.match(LIST_RE);
+    if (listMatch) {
+      const ordered = /^\d/.test(listMatch[2]);
+      out.push(ordered ? '<ol>' : '<ul>');
+      while (i < lines.length) {
+        const m = lines[i].match(LIST_RE);
+        if (!m || /^\d/.test(m[2]) !== ordered) break;
+        // Content column: indent + marker + spaces (5+ spaces => just one, CommonMark)
+        const spaces = m[3].length > 4 ? 1 : m[3].length;
+        const contentCol = m[1].length + m[2].length + spaces;
+        const first = m[3].length > 4 ? m[3].slice(1) + m[4] : m[4];
+        const body = [];
         i++;
-      }
-      out.push('</ul>');
-      continue;
-    }
+        while (i < lines.length) {
+          const l = expandIndent(lines[i]);
+          if (l.trim() === '') { body.push(''); i++; continue; }
+          if (indentOf(l) >= contentCol) { body.push(l.slice(contentCol)); i++; continue; }
+          break;
+        }
+        while (body.length && body[body.length - 1] === '') body.pop();
 
-    // Ordered list — use <li value="N"> so numbers are correct even if items end up in separate <ol>s
-    if (/^\d+\. /.test(line)) {
-      out.push('<ol>');
-      let itemNum = parseInt(line.match(/^(\d+)\. /)[1], 10);
-      while (i < lines.length && /^\d+\. /.test(lines[i])) {
-        out.push(`<li value="${itemNum}">` + inlineMarkdown(esc(lines[i].replace(/^\d+\. /, '')), safeHref, esc) + '</li>');
-        itemNum++;
-        i++;
+        const openTag = ordered ? `<li value="${parseInt(m[2], 10)}">` : '<li>';
+        if (body.length === 0 || depth >= 16) {
+          // Tight single-line item (or recursion limit): inline content only
+          const flat = body.length ? [first, ...body.map(b => b.trim())].join(' ') : first;
+          out.push(openTag + inlineMarkdown(esc(flat), safeHref, esc) + '</li>');
+        } else {
+          // Loose item: a blank line (outside fenced code) separating direct
+          // child blocks, i.e. followed by a non-list, unindented line.
+          let loose = false;
+          let inFence = false;
+          for (let k = 0; k < body.length; k++) {
+            if (FENCE_RE.test(body[k])) { inFence = !inFence; continue; }
+            if (!inFence && body[k] === '' && k + 1 < body.length && body[k + 1] !== '' &&
+                indentOf(body[k + 1]) === 0 && !LIST_RE.test(body[k + 1])) {
+              loose = true;
+              break;
+            }
+          }
+          const inner = renderMarkdown([first, ...body].join('\n'), { tight: !loose, depth: depth + 1 });
+          out.push(openTag + inner + '</li>');
+        }
+        // Skip blank lines between items; continue only on a sibling marker
+        let j = i;
+        while (j < lines.length && lines[j].trim() === '') j++;
+        const next = j < lines.length ? lines[j].match(LIST_RE) : null;
+        if (!next || /^\d/.test(next[2]) !== ordered) break;
+        i = j;
       }
-      out.push('</ol>');
+      out.push(ordered ? '</ol>' : '</ul>');
       continue;
     }
 
@@ -409,12 +465,15 @@ function renderMarkdown(text) {
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
-      !/^(#{1,3} |```|> |[-*+] |\d+\. |---+$|\*\*\*+$|___+$|\|)/.test(lines[i])
+      !/^(#{1,3} |> |---+$|\*\*\*+$|___+$|\|)/.test(lines[i]) &&
+      !FENCE_RE.test(lines[i]) &&
+      !LIST_RE.test(lines[i])
     ) {
       paraLines.push(lines[i]);
       i++;
     }
-    out.push('<p>' + inlineMarkdown(esc(paraLines.join(' ')), safeHref, esc) + '</p>');
+    const paraHtml = inlineMarkdown(esc(paraLines.join(' ')), safeHref, esc);
+    out.push(tight ? paraHtml : '<p>' + paraHtml + '</p>');
   }
   return out.join('\n');
 }
